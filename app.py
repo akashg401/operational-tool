@@ -1132,8 +1132,8 @@ elif st.session_state["page"] == "home":
     with assistant_col:
         tool_card(
             "assistant", "Operations Assistant",
-            "Ask for a task in plain language and get guided to the right workflow.",
-            "Task instruction", "Guided workflow",
+            "Attach files or paste data, ask for a task and download results directly in chat.",
+            "Files, pasted data, command", "Processed files in chat",
         )
     with intake_col:
         tool_card(

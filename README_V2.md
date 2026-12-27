@@ -26,23 +26,13 @@ Use **Switch to Classic** at the top of any page for the familiar five-tool layo
 - **Universal Passenger Intake:** multiple XLSX/XLS documents and sheets, DOCX tables/paragraphs, PDF tables and labeled text, scanned PDF OCR, pasted labeled email/Markdown/TSV/CSV data. Unknown formats are flagged, not silently treated as valid passengers. Source filenames/sheets/pages/rows are shown. Exact duplicate passengers for the same confirmed trip are merged; conflicting records stay in review. Common defaults are optional, not prefilled with today's date. A compiled snapshot of the public static PIN master accelerates lookup; changes to the XLSX are detected by its SHA-256, and the updated workbook takes precedence. Only reference data is cached. Known legacy defaults are flagged. Review and edit the data grid, review validation errors, remove a conflicting row only after verifying its source, and download a draft or formatted portal file.
 - **Dolphin template:** approved 37-column Sheet1, exact headings/order/style. Template asset uses the latest blank workbook and contains no passenger values. The output includes shared strings to address the documented portal compatibility concern. Actual issuance through Dolphin has not been tested. Global CSV retains legacy schema. Both the new intake and old Dolphin formatter now use the approved template.
 - **UI:** neutral gray background, white cards, charcoal text and teal actions; navigation sidebar, wider workspace, guided input → configure → review → export.
-- **Operations Assistant:** free intent-based routing for five supported operations; execute universal intake, PDF merging, and report merging within the assistant. It opens the existing dedicated screens for PDF splitting and downloading because these require method and link settings. Review every generated file before use. No policy is issued, payment made or email sent. Ambiguous or unsupported requests require an explicit selection.
+- **Operations Assistant:** Chat with multiple files and pasted data in a single composer. All five supported operations execute within chat, with clarification for missing portal, split method, invoice trigger or folder structure; downloadable results and validation reports stay in chat. Review every generated file before use. No policy is issued, payment made or email sent. Ambiguous or unsupported requests require an explicit selection.
 
-## Optional true local AI (no paid API)
+## Open-source AI (no paid API)
 
-The hosted baseline is a rule-based workflow router, **not a full conversational LLM**. If running this toolkit on a computer where you have installed Ollama, you can enable a small local open-weight instruction model to classify unclear workflow requests. It is optional and does not alter existing deterministic processing or validation. The cloud free tier should leave this disabled; it cannot reach your laptop's loopback interface. Only the instruction text (not attachment bytes) is sent to the local model. Use the approved local environment for any business data.
+The assistant uses Apache-2.0 licensed HuggingFaceTB/SmolLM2-135M-Instruct with quantized ONNX weights for local CPU inference. The public model weights are downloaded once when needed; no paid inference API or account is required, and passenger files are not transmitted to a model provider. The small model interprets the instruction, not passenger fields; deterministic Python handles the actual data processing. Suggested routes from unclear commands require confirmation. If the model cannot load, explicit supported commands continue working through the deterministic classifier.
 
-Install Ollama from https://ollama.com/ if appropriate, then in PowerShell:
-
-```powershell
-ollama pull qwen2.5:1.5b
-$env:TOOLKIT_LOCAL_AI = '1'
-python -m streamlit run app.py
-```
-
-Ollama must be running on `127.0.0.1:11434`. The selected local model is approximately 1 GB to download, and inference uses your existing computer resources; no external paid API account is required. If absent or unavailable, the app falls back to asking the user to choose a workflow. The local model response is restricted to a supported route and cannot execute code or directly issue insurance. Actual model inference is not verified on this development environment; the core route classifier is tested.
-
-Sources: https://docs.ollama.com/capabilities/structured-outputs and https://ollama.com/library/qwen2.5:1.5b
+Source: https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct
 
 ## Known limitations
 
