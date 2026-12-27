@@ -14,7 +14,7 @@ class Route:
     examples: tuple[str, ...]
 
 ROUTES = (
-    Route('intake','Universal Passenger Intake','Convert Excel, Word, and pasted passenger details into portal-ready exports.',('format passengers for dolphin','prepare portal format','convert omp forms to global portal','merge passenger files','extract pax data','convert pasted details to excel','format csv')),
+    Route('intake','Universal Passenger Intake','Convert Excel, Word, PDFs and pasted passenger details into portal-ready exports.',('format passengers for dolphin','prepare portal format','convert omp forms to global portal','merge passenger files','extract pax data','convert pasted details to excel','format csv','convert pdf to excel','convert pdfs to excel','convert pdf to portal format')),
     Route('report_merger','Policy Report Merger','Combine issued-policy reports and preserve policy hyperlinks.',('merge policy reports','combine issuance reports','consolidate policy report','merge assistance programme reports')),
     Route('policy','Policy Downloader','Download policy PDFs from a supported report and organize by hub.',('download policies','download policy pdfs','bulk download issued policies','hub wise policy download')),
     Route('split','PDF Splitter','Split combined policy or invoice PDFs.',('split pdf','split merged policy pdf','split invoices','separate policy documents','extract individual policies')),
@@ -42,7 +42,8 @@ def classify(text: str) -> tuple[Route | None, str]:
         exact=any(example in text for example in route.examples)
         score=matches + (3 if exact else 0)
         # A portal instruction alone is specific enough to route.
-        if route.key=='intake' and re.search(r'\b(portal format|dolphin portal|global portal)\b',text): score+=2
+        if route.key=='intake' and re.search(r'\b(portal format|dolphin portal|global portal|upload[- ]ready)\b',text): score+=2
+        if route.key=='intake' and re.search(r'\bpdfs?\b',text) and re.search(r'\b(excel|xlsx|csv|portal)\b',text) and re.search(r'\b(convert|extract|format|prepare|transform)\b',text): score+=3
         scores.append((score,route))
     scores.sort(key=lambda item:item[0],reverse=True)
     first,route=scores[0]

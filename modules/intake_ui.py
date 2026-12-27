@@ -23,7 +23,8 @@ def render_intake(prefix='intake', portal_default='Dolphin portal', embedded=Fal
         st.header('Universal Passenger Intake')
         st.caption('Combine files and pasted passenger details; review exceptions before exporting.')
     st.markdown('#### 1 · Upload passenger details')
-    files=st.file_uploader('Excel or Word documents',type=['xlsx','xls','docx'],accept_multiple_files=True,key=f'{prefix}_files',help='Read every worksheet and supported Word table. Upload the most authoritative source first.')
+    files=st.file_uploader('Excel, Word or PDF documents',type=['xlsx','xls','docx','pdf'],accept_multiple_files=True,key=f'{prefix}_files',help='Upload multiple files together. Reads supported worksheets, Word forms, PDF tables and labeled text. Scanned PDFs need OCR and may require extra review.')
+    st.caption('Combine PDF, XLS/XLSX and DOCX files in the same batch. For PDFs, split files larger than 60 pages or 8 scanned pages. Always check PDF/OCR results against the original document.')
     pasted=st.text_area('Or paste an email, table or passenger form',height=145,key=f'{prefix}_pasted',placeholder='Paste passenger data here. Use a header row or clearly labeled fields.')
     st.markdown('#### 2 · Configure output')
     portal=st.radio('Portal', ['Dolphin portal','Global portal'],index=0 if portal_default.startswith('Dolphin') else 1,horizontal=True,key=f'{prefix}_portal')
@@ -44,7 +45,7 @@ def render_intake(prefix='intake', portal_default='Dolphin portal', embedded=Fal
             st.error('End date cannot come before start date.');return
         defaults={k:v for k,v in {'start_date':start.strftime('%d/%m/%Y') if start else '', 'end_date':end.strftime('%d/%m/%Y') if end else '', 'cr_reference':cr,'address_line_1':address}.items() if v}
         try:
-            with st.spinner('Reading sources and checking records…'):
+            with st.spinner('Reading files, extracting PDF text or scans, and checking records…'):
                 records,issues=collect_intake([(f.name,f.getvalue()) for f in files],pasted_text=pasted,defaults=defaults,pin_master_path=ROOT/'pin_master.xlsx')
             st.session_state.pop(editor_key,None)
             st.session_state[result_key]={'records':records,'issues':issues,'portal':portal,'digest':digest}

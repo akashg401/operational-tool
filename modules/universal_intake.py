@@ -4,6 +4,9 @@ from __future__ import annotations
 import csv
 import io
 import re
+import shutil
+import subprocess
+import time
 import zipfile
 from copy import copy
 from datetime import date, datetime
@@ -273,6 +276,232 @@ def _spreadsheet_matrix(frame):
     return frame.values.tolist()
 
 
+# Explicit limits keep free hosting usable with damaged or extremely large PDFs.
+PDF_MAX_PAGES = 60
+PDF_MAX_OCR_PAGES = 8
+PDF_MAX_SECONDS = 100
+PDF_OCR_SECONDS = 12
+
+
+def _pdf_issue(issues, filename, page, severity, message, stage="PDF"):
+    issues.append(_issue(severity, "input", message, _record(filename, f"Page {page} · {stage}", "")))
+
+
+def _pdf_parse_text(text, source, page_name, issues):
+    """Feed explicit labels or an aligned tabular header to the existing parser.
+
+    PDFs often print a label and value in separate columns without colons. Preserve
+    layout spaces for that case but never treat unlabeled prose as passenger data.
+    """
+    if not text or not text.strip():
+        return []
+    lines = [_string(line) for line in text.splitlines() if line.strip()]
+    # Large positional gaps are produced by extract_text(layout=True) and OCR.
+    split = [re.split(r"(?:\t+| {3,})", line) for line in lines]
+    # Delimiter inference is allowed only if a real identity-bearing header exists.
+    # Pad missing cells only when a matrix has a clear, stable column count.
+    recognized_header = False
+    for header_idx, row in enumerate(split):
+        if not _is_header(row):
+            continue
+        recognized_header = True
+        width = len(row)
+        after = [r for r in split[header_idx + 1:] if any(_string(v) for v in r) and not _is_header(r)]
+        aligned = [r for r in after if len(r) == width]
+        if not aligned:
+            continue
+        scratch = []
+        result = _parse_matrix([row, *aligned], source, page_name, scratch)
+        if result:
+            issues.extend(scratch)
+            if len(aligned) != len(after):
+                issues.append(_issue("warning", "input", "Some visually aligned PDF rows were ambiguous and were not imported",
+                                     _record(source, page_name, "")))
+            return result
+    if recognized_header:
+        issues.append(_issue("warning", "input", "A passenger header was recognized but the PDF's rows could not be safely aligned; review manually",
+                             _record(source, page_name, "")))
+        return []
+    rewritten = []
+    for line, parts in zip(lines, split):
+        if len(parts) > 1 and map_intake_header(parts[0]) and ":" not in parts[0]:
+            rewritten.append(parts[0] + ": " + " ".join(parts[1:]))
+        else:
+            rewritten.append(line)
+    return _parse_text("\n".join(rewritten), source, page_name, issues)
+
+
+def _ocr_page(page, timeout):
+    """Render a page using PDFium; transcribe locally using Tesseract TSV.
+
+    Input and output are pipes, not customer-data files. Return plain and
+    spatially aligned text plus confidence diagnostics.
+    """
+    width = max(float(page.width), 1)
+    height = max(float(page.height), 1)
+    # Letter/A4 at 200dpi, cap maximum dimension for oversize drawings.
+    dpi = max(1, min(200, int(2400 * 72 / max(width, height))))
+    png = io.BytesIO()
+    page.to_image(resolution=dpi).original.convert("RGB").save(png, format="PNG")
+    # Language is deliberately fixed to English; additional OCR language packs
+    # are not silently downloaded or sent to an external service.
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
+        input=png.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=max(1, timeout), check=True,
+    )
+    tsv = result.stdout.decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(tsv), delimiter="\t")
+    line_groups = {}
+    confidences = []
+    for word in reader:
+        raw = (word.get("text") or "").strip()
+        if not raw:
+            continue
+        try:
+            conf = float(word["conf"])
+            left, top, wide, high = [int(word[key]) for key in ("left", "top", "width", "height")]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if conf >= 0:
+            confidences.append(conf)
+        key = tuple(word.get(k) for k in ("block_num", "par_num", "line_num"))
+        line_groups.setdefault(key, []).append((left, wide, high, raw))
+    text_lines = []
+    for words in line_groups.values():
+        words.sort()
+        typical = sorted([h for _,_,h,_ in words])[len(words)//2]
+        chunks = []
+        previous_right = 0
+        for left,wide,high,raw in words:
+            if chunks:
+                gap = left - previous_right
+                chunks.append("\t" if gap > max(typical * 1.5, 16) else " ")
+            chunks.append(raw)
+            previous_right = left + wide
+        text_lines.append("".join(chunks))
+    confidence = sum(confidences) / len(confidences) if confidences else 0
+    low_fraction = sum(c < 65 for c in confidences) / len(confidences) if confidences else 1
+    return "\n".join(text_lines), confidence, low_fraction
+
+
+def _parse_pdf(filename, data, issues):
+    """Collect page-level candidates from text tables, forms and scanned pages."""
+    import pdfplumber
+    records = []
+    ocr_count = 0
+    deadline = time.monotonic() + PDF_MAX_SECONDS
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as document:
+            count = len(document.pages)
+            if count > PDF_MAX_PAGES:
+                _pdf_issue(issues, filename, PDF_MAX_PAGES + 1, "warning",
+                           f"PDF has {count} pages; only first {PDF_MAX_PAGES} were processed. Split the rest into smaller PDFs.")
+            for page_num, page in enumerate(document.pages[:PDF_MAX_PAGES], 1):
+                if time.monotonic() >= deadline:
+                    _pdf_issue(issues, filename, page_num, "warning", "PDF time limit reached; this and later pages were not processed")
+                    break
+                page_results = []
+                parsed_boxes = []
+                try:
+                    # First try actual ruled tables. Once recognized, remove
+                    # their glyphs from text extraction to prevent a second
+                    # interpretation of the same rows.
+                    for table_no, table in enumerate(page.find_tables(), 1):
+                        candidate_issues = []
+                        matrix = table.extract()
+                        candidate = _parse_matrix(matrix, filename, f"Page {page_num} · Table {table_no}", candidate_issues)
+                        if candidate:
+                            page_results.extend(candidate)
+                            parsed_boxes.append(table.bbox)
+                            issues.extend(candidate_issues)
+                    if parsed_boxes:
+                        def outside_table(obj):
+                            if obj.get("object_type") != "char":
+                                return True
+                            try:
+                                cx = (obj["x0"] + obj["x1"]) / 2
+                                cy = (obj["top"] + obj["bottom"]) / 2
+                            except KeyError:
+                                return True
+                            return not any(x0 <= cx <= x1 and top <= cy <= bottom for x0, top, x1, bottom in parsed_boxes)
+                        remainder = page.filter(outside_table)
+                    else:
+                        remainder = page
+                    remainder_text = remainder.extract_text(layout=True) or ""
+                    candidate_issues = []
+                    text_records = _pdf_parse_text(remainder_text, filename, f"Page {page_num} · Text", candidate_issues)
+                    # Spatial text extraction occasionally includes boundary glyphs.
+                    # Suppress only records whose identity plus all non-empty fields
+                    # already agree with a table record on this same page.
+                    for record in text_records:
+                        if any(_same_pdf_record(known, record) for known in page_results):
+                            continue
+                        page_results.append(record)
+                    if text_records or (not page_results and candidate_issues):
+                        issues.extend(candidate_issues)
+                    if page_results:
+                        records.extend(page_results)
+                        continue
+                    # A text page that couldn't be mapped may still contain a
+                    # scanned form under a printed page heading or stamp.
+                    image_area = sum(max(0, float(img.get("width", 0))) * max(0, float(img.get("height", 0)))
+                                     for img in page.images)
+                    has_scan = len(remainder_text.strip()) < 25 or image_area > page.width * page.height * .15
+                    if not has_scan:
+                        _pdf_issue(issues, filename, page_num, "warning",
+                                   "Text exists on this PDF page but no recognizable passenger table or labeled form was found; review manually")
+                        continue
+                    if not shutil.which("tesseract"):
+                        _pdf_issue(issues, filename, page_num, "warning", "Scanned page needs local Tesseract OCR; OCR engine is unavailable")
+                        continue
+                    if ocr_count >= PDF_MAX_OCR_PAGES:
+                        _pdf_issue(issues, filename, page_num, "warning",
+                                   f"OCR limit of {PDF_MAX_OCR_PAGES} scanned pages per PDF reached; split scanned pages into smaller PDFs", "OCR")
+                        continue
+                    ocr_count += 1
+                    timeout = min(PDF_OCR_SECONDS, deadline - time.monotonic())
+                    if timeout <= 0:
+                        _pdf_issue(issues, filename, page_num, "warning", "PDF time limit reached before OCR; review page manually", "OCR")
+                        continue
+                    try:
+                        ocr_text, confidence, low_fraction = _ocr_page(page, timeout)
+                        ocr_issues = []
+                        ocr_records = _pdf_parse_text(ocr_text, filename, f"Page {page_num} · OCR", ocr_issues)
+                        issues.extend(ocr_issues)
+                        if not ocr_records:
+                            _pdf_issue(issues, filename, page_num, "warning", "OCR could not identify labeled passenger data; review the scanned page manually", "OCR")
+                            continue
+                        records.extend(ocr_records)
+                        quality_warning = confidence < 80 or low_fraction > .15
+                        _pdf_issue(issues, filename, page_num, "warning",
+                                   ("Low-confidence OCR; every extracted value needs manual confirmation" if quality_warning else
+                                    "OCR transcription; verify names, passport numbers, dates and all values against the original image"),
+                                   "OCR")
+                    except subprocess.TimeoutExpired:
+                        _pdf_issue(issues, filename, page_num, "warning", "OCR time limit reached; review page manually", "OCR")
+                    except (subprocess.CalledProcessError, OSError):
+                        _pdf_issue(issues, filename, page_num, "warning", "Local OCR did not finish; verify engine/language pack and review page manually", "OCR")
+                except Exception as exc:
+                    _pdf_issue(issues, filename, page_num, "warning",
+                               f"Could not parse PDF page ({type(exc).__name__}); review manually")
+    except Exception as exc:
+        issues.append(_issue("error", "input", f"Cannot read PDF: {type(exc).__name__}", _record(filename, "", "")))
+    return records
+
+
+def _same_pdf_record(table_record, text_record):
+    """Suppress overlapping readings of the same glyphs without merging conflicts."""
+    def norm(value):
+        return " ".join(_string(value).upper().split())
+    matching_identity = any(norm(table_record.get(k)) and norm(table_record.get(k)) == norm(text_record.get(k))
+                            for k in ("passport_number", "full_name", "given_name"))
+    if not matching_identity:
+        return False
+    return all(k in PROVENANCE or not norm(v) or norm(table_record.get(k)) == norm(v)
+               for k, v in text_record.items())
+
+
 def _parse_file(filename, data, issues):
     suffix = Path(filename).suffix.lower()
     records = []
@@ -287,6 +516,8 @@ def _parse_file(filename, data, issues):
                         issues.append(_issue("warning", "input", "Worksheet has data but no recognizable passenger records", _record(filename, sheet, "")))
         except Exception as exc:
             issues.append(_issue("error", "input", f"Cannot read spreadsheet: {type(exc).__name__}", _record(filename, "", "")))
+    elif suffix == ".pdf":
+        records.extend(_parse_pdf(filename, data, issues))
     elif suffix == ".docx":
         try:
             from docx import Document

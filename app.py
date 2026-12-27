@@ -31,14 +31,14 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-      .stApp { background: #F3F6FA; }
+      .stApp { background: #F7F7F7; }
       .block-container {
           max-width: 1320px;
           padding-top: 2rem;
           padding-bottom: 2rem;
       }
       [data-testid="stSidebar"] {
-          border-right: 1px solid #D8E1EC;
+          border-right: 1px solid #D9D9D9;
       }
       [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
           gap: .38rem;
@@ -54,7 +54,7 @@ st.markdown(
           border-radius: .85rem;
       }
       .tool-hero {
-          border: 1px solid #D8E1EC;
+          border: 1px solid #D9D9D9;
           border-top: 4px solid #0F766E;
           background: #FFFFFF;
           border-radius: 1rem;
@@ -72,12 +72,12 @@ st.markdown(
           font-size: clamp(1.8rem, 4vw, 2.6rem);
           margin: .3rem 0 .45rem;
           padding: 0;
-          color: #162C45;
+          color: #262730;
           line-height: 1.16;
       }
       .tool-hero p {
           margin: 0;
-          color: #475569;
+          color: #5F6368;
           max-width: 55rem;
           font-size: .98rem;
           line-height: 1.52;
@@ -90,7 +90,7 @@ st.markdown(
           text-transform: uppercase;
       }
       .footer {
-          color: #475569;
+          color: #5F6368;
           text-align: center;
           margin-top: 1.25rem;
           font-size: .82rem;
@@ -1139,7 +1139,7 @@ elif st.session_state["page"] == "home":
         tool_card(
             "intake", "Universal Passenger Intake",
             "Collect information from different passenger sources, review records and prepare the portal file.",
-            "Excel, Word or text", "Reviewed passenger workbook",
+            "Excel, Word, PDF or text", "Reviewed passenger workbook",
         )
 
     st.markdown("### Policy operations")
