@@ -1,108 +1,86 @@
-import pandas as pd
+"""Lookup of static, non-passenger PIN reference data.
+
+A compiled public master is used only when its SHA256 matches the workbook.
+Edits to the workbook automatically fall back to reading the updated data.
+"""
+from functools import lru_cache
+from pathlib import Path
+import gzip
+import hashlib
+import json
 import re
+from openpyxl import load_workbook
+
+
+def _normalize_pin(value):
+    digits=re.sub(r'\D','',str(value or '').strip())
+    return digits[:6] if len(digits)>=6 else ''
+
+
+def _text(value,default=''):
+    return default if value is None else str(value).strip().upper()
+
+
+def _hash(source):
+    return hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def _from_workbook(path):
+    wb=load_workbook(path,read_only=True,data_only=True)
+    try:
+        rows=wb.active.iter_rows(values_only=True)
+        headers=[str(c or '').strip().lower() for c in next(rows)]
+        required=['pincode','statename','districtsname','city','country']
+        missing=set(required)-set(headers)
+        if missing: raise ValueError('Missing columns in PIN master: '+', '.join(sorted(missing)))
+        p,s,d,c,n=[headers.index(x) for x in required]
+        result={}
+        for row in rows:
+            pin=_normalize_pin(row[p])
+            if pin:
+                result[pin]={'city':_text(row[c]),'district':_text(row[d]),'state':_text(row[s]),'country':_text(row[n],'INDIA')}
+        return result
+    finally:
+        wb.close()
+
+
+def compile_master(path,output):
+    path=Path(path)
+    mapping=_from_workbook(path)
+    with gzip.open(output,'wt',encoding='utf8') as stream:
+        json.dump({'sha256':_hash(path),'pins':mapping},stream,separators=(',',':'),sort_keys=True)
+    return len(mapping)
+
+
+@lru_cache(maxsize=2)
+def _load_reference(path,digest):
+    # The cache is strictly static reference data, never uploaded passenger data.
+    source=Path(path)
+    compiled=source.with_suffix('.json.gz')
+    if compiled.exists():
+        try:
+            with gzip.open(compiled,'rt',encoding='utf8') as stream: content=json.load(stream)
+            if content.get('sha256')==digest: return content['pins']
+        except (OSError,ValueError,KeyError): pass
+    return _from_workbook(source)
 
 
 class PinLookup:
+    def __init__(self,pin_master_path):
+        source=Path(pin_master_path).resolve()
+        self.pin_map=_load_reference(str(source),_hash(source))
 
-    def __init__(self, pin_master_path):
-        self.pin_map = self._load_pin_master(pin_master_path)
-
-    def _load_pin_master(self, path):
-
-        df = pd.read_excel(path)
-
-        # Normalize column names
-        df.columns = [
-            str(col).strip().lower()
-            for col in df.columns
-        ]
-
-        # Expected columns from your master
-        required_cols = {
-            "pincode": "pincode",
-            "statename": "state",
-            "districtsname": "district",
-            "city": "city",
-            "country": "country",
-        }
-    
-        # Validate required columns
-        for source_col in required_cols.keys():
-            if source_col not in df.columns:
-                raise ValueError(
-                    f"Missing column in PIN master: {source_col}"
-                )
-
-        pin_dict = {}
-
-        for _, row in df.iterrows():
-
-            pin = self._normalize_pin(
-                row["pincode"]
-            )
-
-            if not pin:
-                continue
-
-            pin_dict[pin] = {
-                "city": (
-    ""
-    if pd.isna(row["city"])
-    else str(row["city"]).strip().upper()
-),
-
-"district": (
-    ""
-    if pd.isna(row["districtsname"])
-    else str(row["districtsname"]).strip().upper()
-),
-
-"state": (
-    ""
-    if pd.isna(row["statename"])
-    else str(row["statename"]).strip().upper()
-),
-
-"country": (
-    "INDIA"
-    if pd.isna(row["country"])
-    else str(row["country"]).strip().upper()
-),
-            }
-
-        return pin_dict
-
-    # ---------------------------------------------------
-    # Main Lookup
-    # ---------------------------------------------------
-    def get_location(self, pincode):
-
-        pincode = self._normalize_pin(pincode)
-
-        if not pincode:
-            return {}
-
-        return self.pin_map.get(
-            pincode,
-            {
-                "city": "",
-                "district": "",
-                "state": "",
-                "country": "",
-            }
-        )
-
-    # ---------------------------------------------------
-    # Normalize PIN
-    # ---------------------------------------------------
     @staticmethod
-    def _normalize_pin(value):
+    def _normalize_pin(value): return _normalize_pin(value)
 
-        value = str(value or "").strip()
+    def get_location(self,pincode):
+        pincode=_normalize_pin(pincode)
+        if not pincode:return {}
+        return dict(self.pin_map.get(pincode,{'city':'','district':'','state':'','country':''}))
 
-        digits = re.sub(r"\D", "", value)
 
-        if len(digits) >= 6:
-            return digits[:6]
-
-        return ""
+if __name__=='__main__':
+    import argparse
+    p=argparse.ArgumentParser(description='Compile the static PIN workbook for faster startup')
+    p.add_argument('workbook',nargs='?',default='pin_master.xlsx')
+    args=p.parse_args();source=Path(args.workbook);print('Compiled',compile_master(source,source.with_suffix('.json.gz')),'PINs')

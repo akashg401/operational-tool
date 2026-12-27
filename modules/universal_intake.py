@@ -1,0 +1,651 @@
+"""Deterministic, in-memory passenger intake. Never infers undocumented values."""
+from __future__ import annotations
+
+import csv
+import io
+import re
+import zipfile
+from copy import copy
+from datetime import date, datetime
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.styles.numbers import is_date_format
+
+from modules.pax.config import CANONICAL_COLUMNS, DEFAULT_VALUES, HEADER_MAPPING, RELATIONSHIP_MAP
+from modules.pax.exporter import export_old_portal
+from modules.pax.normalizer import normalize_date
+from modules.pax.validators import validate_row
+
+EXTRA_FIELDS = [
+    "given_name", "surname", "university_name", "university_address",
+    "sponsor_name", "sponsor_relationship", "pre_existing_disease",
+    "bank_name", "branch_name", "account_number", "ifsc_code", "micr_code",
+    "nominee_bank_name", "nominee_account_number", "nominee_ifsc_code",
+]
+PROVENANCE = ["source_file", "source_sheet_name", "source_row"]
+INTAKE_COLUMNS = PROVENANCE + [c for c in CANONICAL_COLUMNS if c not in PROVENANCE] + EXTRA_FIELDS
+ISSUE_COLUMNS = ["severity", "row_index", "source_file", "source_sheet_name", "source_row", "field", "issue"]
+IDENTITY = {"full_name", "given_name", "surname", "passport_number", "dob"}
+REQUIRED = {"start_date", "end_date", "passport_number", "full_name", "gender", "dob",
+            "nominee", "nominee_relation", "address_line_1", "pincode", "city",
+            "district", "state", "country", "mobile_number", "email"}
+
+DOLPHIN_HEADERS = [
+    "Start Date(DD/MM/YYYY)*", "End Date(DD/MM/YYYY)*", "Passport Number*", "Name*", "Gender*",
+    "Date of Birth(DD/MM/YYYY)*", "Nominee*", "Relationship*", "Address*", "Pincode*", "City*",
+    "District*", "State*", "Country*", "Mobile Number (Without Code)*", "Email Address*", "Remarks",
+    "CR Reference Number", "Past Illness", "Emergency Contact Person", "Emergency Contact Number",
+    "Emergency Email ID", "GST Number", "GST State", "University Name", "University Address",
+    "Sponsor Name", "Sponsor Relationship", "Pre Existing Disease", "BANK NAME", "BRANCH NAME",
+    "ACCOUNT NUMBER", "IFSC CODE", "MICR CODE", "NOMINEE BANK NAME", "NOMINEE ACCOUNT NUMBER",
+    "NOMINEE IFSC CODE",
+]
+DOLPHIN_FIELDS = [
+    "start_date", "end_date", "passport_number", "full_name", "gender", "dob", "nominee",
+    "nominee_relation", "address_line_1", "pincode", "city", "district", "state", "country",
+    "mobile_number", "email", "remarks", "cr_reference", "past_illness", "emergency_contact_name",
+    "emergency_contact_number", "emergency_email", "gst_number", "gst_state",
+    "university_name", "university_address", "sponsor_name", "sponsor_relationship",
+    "pre_existing_disease", "bank_name", "branch_name", "account_number", "ifsc_code", "micr_code",
+    "nominee_bank_name", "nominee_account_number", "nominee_ifsc_code",
+]
+
+
+def _string(value):
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%d/%m/%Y")
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _header(value):
+    text = _string(value).lower()
+    text = re.sub(r"\(dd\s*/\s*mm\s*/\s*yyyy\)|\(without code\)", "", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+ALIASES = {_header(k): v for k, v in HEADER_MAPPING.items()}
+ALIASES.update({_header(k): v for k, v in zip(DOLPHIN_HEADERS, DOLPHIN_FIELDS)})
+ALIASES.update({_header(k): k for k in INTAKE_COLUMNS if k not in PROVENANCE})
+ALIASES.update({
+    "passenger name": "full_name", "pax name": "full_name", "insured person": "full_name",
+    "name as per passport given name surname": "full_name", "name as per the passport given name surname": "full_name",
+    "name as per the passport first name last name": "full_name", "name as per passport first name last name": "full_name",
+    "date of birth ddmmyy": "dob", "date of birth ddmmyyyy": "dob", "date of birth dd mm yyyy": "dob",
+    "name of traveller": "full_name", "name of passenger": "full_name",
+    "passport no": "passport_number", "passport number": "passport_number", "passport no as per passport": "passport_number",
+    "date of departure": "start_date", "travel start date": "start_date", "travel dates": "start_date",
+    "travel period": "start_date", "trip dates": "start_date", "travel date range": "start_date",
+    "travel end date": "end_date", "return travel date": "end_date", "travel commencement date": "start_date",
+    "date of return": "end_date", "arrival date in india": "end_date", "birth date": "dob", "d o b": "dob",
+    "residential address": "address_line_1", "address with pin code": "address_line_1",
+    "address and pin code": "address_line_1", "present address": "address_line_1", "pin code": "pincode",
+    "contact no": "mobile_number", "mobile no": "mobile_number", "mobile number without code": "mobile_number",
+    "contact details": "mobile_number", "emailaddress": "email", "email address": "email",
+    "nominee name": "nominee", "nominee relation": "nominee_relation", "nominee relationship": "nominee_relation",
+    "relationship with nominee": "nominee_relation", "nominee name and relationship": "nominee_combined",
+    "nominee name relationship": "nominee_combined", "nominee relation name": "nominee_combined",
+    "travel destination": "destination", "destination": "destination", "destination country": "destination",
+    "country visiting": "destination", "visiting country": "destination", "countries visiting": "destination",
+    "country of residence": "country", "residence country": "country",
+    "middle name": "middle_name", "cr ref": "cr_reference", "cr reference number": "cr_reference",
+    "emergency contact": "emergency_contact_name", "pre existing illness": "past_illness",
+    "pre existing disease": "pre_existing_disease",
+})
+
+
+def map_intake_header(value):
+    return ALIASES.get(_header(value))
+
+
+def _issue(severity, field, issue, record=None, row_index=None):
+    record = record or {}
+    return {"severity": severity, "row_index": row_index, "source_file": record.get("source_file", ""),
+            "source_sheet_name": record.get("source_sheet_name", ""), "source_row": record.get("source_row", ""),
+            "field": field, "issue": issue}
+
+
+def _put(record, field, value, issues):
+    value = _string(value)
+    if not value:
+        return
+    if _string(record.get(field)) and record[field] != value:
+        issues.append(_issue("error", field, "Conflicting values in one source record; first retained for review", record))
+        return
+    record[field] = value
+
+
+def _record(source, sheet, row):
+    return {"source_file": source, "source_sheet_name": sheet, "source_row": str(row)}
+
+
+def _is_header(values):
+    mapped = [map_intake_header(x) for x in values]
+    valid = [x for x in mapped if x]
+    return len(set(valid)) >= 2 and bool(set(valid) & IDENTITY)
+
+
+def _label_pairs(matrix, source, sheet, issues):
+    records = []
+    current = None
+    pending = None
+    for i, row in enumerate(matrix, 1):
+        filled = [_string(v) for v in row if _string(v)]
+        if not filled:
+            continue
+        if len(filled) == 1:
+            # PAX markers split records; ordinary prose is never treated as values.
+            if re.match(r"^(?:pax|passenger|travell?er)\s*(?:[-#: ]*\d+)\b", filled[0], re.I):
+                if current and any(current.get(f) for f in IDENTITY):
+                    records.append(current)
+                    current = None
+                pending = None
+                continue
+            new_label = map_intake_header(filled[0])
+            if new_label:
+                if pending and current:
+                    issues.append(_issue("warning", pending, "Field label without a value; verify source", current))
+                pending = filled[0]
+                continue
+            if pending:
+                filled = [pending, filled[0]]
+                pending = None
+            else:
+                if current and filled[0].lstrip().startswith(("-", "•")):
+                    issues.append(_issue("warning", "unmapped", "Unmapped text line; verify against source", current))
+                continue
+        if len(filled) >= 3 and re.fullmatch(r"\d+[.)]?", filled[0]):
+            filled = filled[1:]
+        field = map_intake_header(filled[0])
+        if not field:
+            if current:
+                issues.append(_issue("warning", "unmapped", "Unmapped label; source needs review", current))
+            continue
+        # This parser accepts explicit label/value records only.
+        if current is None:
+            current = _record(source, sheet, i)
+        value = " ".join(filled[1:]) if len(filled) > 2 else filled[1]
+        if field in ("full_name", "given_name", "passport_number") and current.get(field) and current[field] != value:
+            if current.get("passport_number") and any(current.get(f) for f in ("full_name", "given_name", "surname")):
+                records.append(current)
+                current = _record(source, sheet, i)
+            else:
+                issues.append(_issue("error", field, "Repeated identity label before a complete passenger; split manually", current))
+        _put(current, field, value, issues)
+    if current and any(current.get(f) for f in IDENTITY):
+        records.append(current)
+    elif current:
+        issues.append(_issue("warning", "input", "Labeled fields but no passenger identity; not imported", current))
+    return records
+
+
+def _parse_matrix(matrix, source, sheet, issues):
+    rows = [list(x) for x in matrix]
+    records = []
+    headers = None
+    for i, row in enumerate(rows, 1):
+        if _is_header(row):
+            headers = [map_intake_header(x) for x in row]
+            # Field/value vertical forms may have two recognized labels on one row.
+            continue
+        if headers is None or not any(_string(x) for x in row):
+            continue
+        rec = _record(source, sheet, i)
+        for field, value in zip(headers, row):
+            if field:
+                _put(rec, field, value, issues)
+        for j, value in enumerate(row):
+            if _string(value) and (j >= len(headers) or headers[j] is None):
+                issues.append(_issue("warning", "unmapped", "Unrecognized populated column; verify source", rec))
+        if not any(rec.get(k) for k in IDENTITY):
+            issues.append(_issue("warning", "input", "Row has no mapped identity; not imported", rec))
+            continue
+        records.append(rec)
+    if records:
+        return records
+    return _label_pairs(rows, source, sheet, issues)
+
+
+def _parse_text(text, source, sheet, issues):
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    # Tab-separated and Markdown rows (including separator lines) plus comma CSV.
+    for delimiter in ("\t", "|", ","):
+        if not any(delimiter in line for line in lines):
+            continue
+        if delimiter == "|":
+            matrix = [line.strip("|").split("|") for line in lines if "|" in line and not re.fullmatch(r"[\s|:-]+", line)]
+        else:
+            matrix = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter))
+        if any(_is_header(row) for row in matrix):
+            return _parse_matrix(matrix, source, sheet, issues)
+    # Explicit "label: value", alternating label/value, numbered field/value lines.
+    matrix = []
+    pending = None
+    for line in lines:
+        line = re.sub(r"^\s*(?:[-•]\s*|\d+[.)]\s*)", "", line)
+        if re.match(r"^(?:pax|passenger|travell?er)\s*(?:[-#: ]*\d+)\b", line, re.I):
+            pending = None
+            matrix.append([line])
+            continue
+        match = re.match(r"^([^:]+?)\s*:\s*(.*)$", line)
+        if match and map_intake_header(match.group(1)):
+            if match.group(2).strip():
+                matrix.append([match.group(1), match.group(2)])
+                pending = None
+            else:
+                pending = match.group(1)
+            continue
+        if pending:
+            if map_intake_header(line):
+                matrix.append([pending, ""])
+                pending = line
+            else:
+                matrix.append([pending, line])
+                pending = None
+            continue
+        if map_intake_header(line):
+            pending = line
+    return _label_pairs(matrix, source, sheet, issues)
+
+
+def _read_file(file):
+    if isinstance(file, tuple):
+        filename, payload = file
+        return str(filename), bytes(payload)
+    return getattr(file, "name", "uploaded.xlsx"), file.getvalue() if hasattr(file, "getvalue") else file.read()
+
+
+def _spreadsheet_matrix(frame):
+    return frame.values.tolist()
+
+
+def _parse_file(filename, data, issues):
+    suffix = Path(filename).suffix.lower()
+    records = []
+    if suffix in (".xlsx", ".xls"):
+        try:
+            with pd.ExcelFile(io.BytesIO(data)) as book:
+                for sheet in book.sheet_names:
+                    frame = book.parse(sheet, header=None, dtype=object, keep_default_na=False)
+                    parsed = _parse_matrix(_spreadsheet_matrix(frame), filename, sheet, issues)
+                    records.extend(parsed)
+                    if not parsed and any(_string(v) for row in frame.values.tolist() for v in row):
+                        issues.append(_issue("warning", "input", "Worksheet has data but no recognizable passenger records", _record(filename, sheet, "")))
+        except Exception as exc:
+            issues.append(_issue("error", "input", f"Cannot read spreadsheet: {type(exc).__name__}", _record(filename, "", "")))
+    elif suffix == ".docx":
+        try:
+            from docx import Document
+            document = Document(io.BytesIO(data))
+            for i, table in enumerate(document.tables, 1):
+                matrix = [[c.text for c in row.cells] for row in table.rows]
+                records.extend(_parse_matrix(matrix, filename, f"Table {i}", issues))
+            text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+            records.extend(_parse_text(text, filename, "Paragraphs", issues))
+        except Exception as exc:
+            issues.append(_issue("error", "input", f"Cannot read document: {type(exc).__name__}", _record(filename, "", "")))
+    elif suffix in (".csv", ".tsv", ".txt"):
+        try:
+            records.extend(_parse_text(data.decode("utf-8-sig"), filename, "Text", issues))
+        except UnicodeError:
+            issues.append(_issue("error", "input", "Text file is not UTF-8", _record(filename, "", "")))
+    else:
+        issues.append(_issue("error", "input", "Unsupported file format", _record(filename, "", "")))
+    if not records:
+        issues.append(_issue("warning", "input", "No recognizable passenger records; review file manually", _record(filename, "", "")))
+    return records
+
+
+def _gender(value):
+    value = _string(value).upper().strip(".")
+    if value in {"M", "MR", "MASTER", "MALE", "MSTR"}:
+        return "MALE"
+    if value in {"F", "MS", "MRS", "MISS", "FEMALE", "INF-F"}:
+        return "FEMALE"
+    return value
+
+
+def _one_date(text, year=None):
+    text = _string(text)
+    if not text:
+        return ""
+    for fmt in ("%d %b %y", "%d %B %y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y", "%d %B %Y"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%d/%m/%Y")
+        except ValueError:
+            pass
+    if year is not None:
+        for fmt in ("%d %b", "%d %B", "%d/%m", "%d-%m"):
+            try:
+                result = datetime.strptime(text, fmt).replace(year=year)
+                return result.strftime("%d/%m/%Y")
+            except ValueError:
+                pass
+    return _string(normalize_date(text))
+
+
+def _travel_range(value):
+    """Recognize explicit spans, but never infer a numeric separator as a date span."""
+    parts = re.split(r"\s+(?:to|until|[-–—])\s+|\s*\|\s*", _string(value), maxsplit=1, flags=re.I)
+    if len(parts) != 2:
+        return None
+    current_year = date.today().year
+    start = _one_date(parts[0], current_year)
+    try:
+        start_dt = datetime.strptime(start, "%d/%m/%Y")
+    except ValueError:
+        return None
+    end = _one_date(parts[1], start_dt.year)
+    try:
+        end_dt = datetime.strptime(end, "%d/%m/%Y")
+    except ValueError:
+        return None
+    end_has_year = bool(re.search(r"\b(?:\d{2}|\d{4})$", parts[1].strip())) and bool(
+        re.search(r"(?:[a-zA-Z]|\d{1,2})[ /-]+(?:\d{2}|\d{4})$", parts[1].strip())
+    )
+    # A two-component numeric date never contains a year.
+    if re.fullmatch(r"\d{1,2}[/.-]\d{1,2}", parts[1].strip()):
+        end_has_year = False
+    if end_dt < start_dt and not end_has_year and end_dt.month < start_dt.month:
+        end_dt = end_dt.replace(year=end_dt.year + 1)
+    return start_dt.strftime("%d/%m/%Y"), end_dt.strftime("%d/%m/%Y")
+
+
+def _normalize(rec, defaults, lookup, issues):
+    row = {key: _string(rec.get(key)) for key in INTAKE_COLUMNS}
+    if not row["full_name"]:
+        row["full_name"] = " ".join(_string(rec.get(k)) for k in ("given_name", "middle_name", "surname") if _string(rec.get(k)))
+    name = row["full_name"].upper()
+    title = re.search(r"\b(MASTER|MSTR|MISS|MRS|MR|MS|INF-F)\b", name)
+    if title:
+        inferred = _gender(title.group(1))
+        if not row["gender"]:
+            row["gender"] = inferred
+        elif _gender(row["gender"]) != inferred:
+            issues.append(_issue("error", "gender", "Name title conflicts with supplied gender", row))
+    row["full_name"] = re.sub(r"\b(?:MASTER|MSTR|MISS|MRS|MR|MS|INF-F)\b\.?", "", name)
+    row["full_name"] = " ".join(row["full_name"].split())
+    row["gender"] = _gender(row["gender"])
+    row["passport_number"] = re.sub(r"\s+", "", row["passport_number"]).upper()
+
+    span = _travel_range(row["start_date"])
+    if span:
+        range_start, range_end = span
+        row["start_date"] = range_start
+        if row["end_date"] and _one_date(row["end_date"]) != range_end:
+            issues.append(_issue("error", "end_date", "Travel range conflicts with stated end date", row))
+        else:
+            row["end_date"] = range_end
+    for field in ("start_date", "end_date", "dob"):
+        if not row[field] and defaults.get(field):
+            row[field] = _string(defaults[field])
+            issues.append(_issue("info", field, "Filled from explicit common default", row))
+        if field == "dob" and (re.fullmatch(r"\d{1,2}[/.-]\d{1,2}", row[field]) or re.fullmatch(r"\d{1,2} [A-Za-z]+", row[field])):
+            issues.append(_issue("error", field, "DOB year missing", row))
+        else:
+            row[field] = _one_date(row[field], date.today().year if field != "dob" else None)
+    for field in ("address_line_1", "cr_reference"):
+        if not row[field] and defaults.get(field):
+            row[field] = _string(defaults[field])
+            issues.append(_issue("info", field, "Filled from explicit common default", row))
+    destination = _string(rec.get("destination"))
+    if destination:
+        dest_text = "Destination: " + destination
+        if dest_text not in row["remarks"]:
+            row["remarks"] = "; ".join(x for x in (row["remarks"], dest_text) if x)
+    combined = _string(rec.get("nominee_combined"))
+    if combined:
+        if "/" in combined:
+            nominee, rel = combined.rsplit("/", 1)
+            if not row["nominee"]:
+                row["nominee"] = nominee.strip()
+            if not row["nominee_relation"]:
+                row["nominee_relation"] = rel.strip()
+        else:
+            if not row["nominee"]:
+                row["nominee"] = combined
+            issues.append(_issue("warning", "nominee_relation", "Combined nominee field needs relationship confirmation", row))
+    if not row["pincode"]:
+        match = re.search(r"\b\d{6}\b", row["address_line_1"])
+        if match:
+            row["pincode"] = match.group(0)
+    if lookup and re.fullmatch(r"\d{6}", row["pincode"]):
+        location = lookup.get_location(row["pincode"])
+        for field in ("city", "district", "state", "country"):
+            if not row[field] and location.get(field):
+                row[field] = location[field]
+            elif row[field] and location.get(field) and row[field].casefold() != location[field].casefold():
+                issues.append(_issue("warning", field, "Stated location differs from PIN master; source retained", row))
+    # Preserve locality-bearing address, do not strip substrings such as CITY.
+    for field in ("city", "district", "state", "country", "nominee", "nominee_relation", "ifsc_code", "nominee_ifsc_code"):
+        row[field] = row[field].upper()
+    row["nominee_relation"] = RELATIONSHIP_MAP.get(row["nominee_relation"], row["nominee_relation"])
+    for field in ("mobile_number", "phone_number", "emergency_contact_number"):
+        value = row[field].strip()
+        if value.startswith("+91"):
+            value = value[3:]
+        if re.fullmatch(r"[+()\s\-\d]+", value):
+            row[field] = re.sub(r"\D", "", value)
+    if not row["mobile_number"] and row["phone_number"]:
+        row["mobile_number"] = row["phone_number"]
+    row["email"] = row["email"].lower()
+    for field in ("mobile_number", "email", "nominee", "nominee_relation"):
+        if not row[field]:
+            row[field] = DEFAULT_VALUES[field]
+            issues.append(_issue("warning", field, "Portal fallback value inserted; confirm before issuance", row))
+    return row
+
+
+def _deduplicate(rows, issues):
+    exact = {}
+    retained = []
+    compare = DOLPHIN_FIELDS + ["address_line_2", "phone_number"]
+    for row in rows:
+        trip_key = tuple(row[k] for k in ("passport_number", "start_date", "end_date"))
+        signature = tuple(row.get(f, "") for f in compare)
+        # Never collapse passengers across different trips or with uncertain dates.
+        key = (trip_key, signature)
+        try:
+            complete_trip = bool(trip_key[0]) and datetime.strptime(trip_key[1], "%d/%m/%Y") <= datetime.strptime(trip_key[2], "%d/%m/%Y")
+        except ValueError:
+            complete_trip = False
+        if complete_trip and key in exact:
+            former = exact[key]
+            for p in PROVENANCE:
+                former[p] = "; ".join(dict.fromkeys((former[p] + "; " + row[p]).split("; ")))
+            issues.append(_issue("info", "duplicate", "Exact duplicate consolidated; all source references retained", former))
+            continue
+        if complete_trip:
+            exact[key] = row
+        retained.append(row)
+    return retained
+
+
+def validate_intake(df):
+    """Revalidate edited canonical records; returns one issue row per problem."""
+    issues = []
+    rows = [{k: _string(v) for k, v in row.items()} for row in df.to_dict("records")]
+    groups = {}
+    for i, row in enumerate(rows, 1):
+        present = set()
+        for field, message in validate_row(row, i - 1):
+            issues.append(_issue("error", field, message.split(":")[0], row, i))
+            present.add(field)
+        for field in REQUIRED:
+            if not row.get(field) and field not in present:
+                issues.append(_issue("error", field, "Required field missing", row, i))
+        if row.get("pincode") and not re.fullmatch(r"\d{6}", row["pincode"]):
+            issues.append(_issue("warning", "pincode", "PIN is not six digits; verify as applicable", row, i))
+        for field in ("mobile_number", "email"):
+            if row.get(field) == DEFAULT_VALUES[field]:
+                issues.append(_issue("warning", field, "Placeholder contact detail; confirm", row, i))
+        key = tuple(row.get(k, "") for k in ("passport_number", "start_date", "end_date"))
+        if all(key):
+            groups.setdefault(key, []).append((i, row))
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        distinct = {tuple(row.get(f, "") for f in DOLPHIN_FIELDS) for _, row in group}
+        for i, row in group:
+            issues.append(_issue("error" if len(distinct) > 1 else "warning", "duplicate",
+                                 "Conflicting records for same passport and trip; choose correct row manually" if len(distinct) > 1 else
+                                 "Duplicate record for same passenger and trip", row, i))
+    return pd.DataFrame(issues, columns=ISSUE_COLUMNS)
+
+
+def collect_intake(files=(), pasted_text="", defaults=None, pin_master_path=None):
+    """Parse all inputs in memory into editable canonical data and a source-aware issue report."""
+    defaults = defaults or {}
+    issues = []
+    raw = []
+    for file in files or ():
+        try:
+            name, payload = _read_file(file)
+            raw.extend(_parse_file(name, payload, issues))
+        except Exception as exc:
+            issues.append(_issue("error", "input", f"Could not open file: {type(exc).__name__}"))
+    if pasted_text.strip():
+        parsed = _parse_text(pasted_text, "Pasted text", "Email / text", issues)
+        raw.extend(parsed)
+        if not parsed:
+            issues.append(_issue("warning", "input", "Pasted text has no recognizable passenger structure; use labeled fields or a table"))
+    lookup = None
+    if pin_master_path:
+        try:
+            from modules.pax.lookup import PinLookup
+            lookup = PinLookup(pin_master_path)
+        except Exception as exc:
+            issues.append(_issue("warning", "pincode", f"PIN master unavailable: {type(exc).__name__}"))
+    rows = _deduplicate([_normalize(r, defaults, lookup, issues) for r in raw], issues)
+    df = pd.DataFrame(rows, columns=INTAKE_COLUMNS).fillna("")
+    report = pd.concat([pd.DataFrame(issues, columns=ISSUE_COLUMNS), validate_intake(df)], ignore_index=True)
+    return df, report
+
+
+def _shared_strings(payload):
+    """Convert openpyxl inline strings into shared strings required by Dolphin."""
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    cns = "http://schemas.openxmlformats.org/package/2006/content-types"
+    rns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    strings = []
+    indices = {}
+    count = 0
+    source = zipfile.ZipFile(io.BytesIO(payload))
+    out_buffer = io.BytesIO()
+    with source, zipfile.ZipFile(out_buffer, "w", zipfile.ZIP_DEFLATED) as out:
+        for item in source.infolist():
+            data = source.read(item.filename)
+            if item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
+                root = ET.fromstring(data)
+                for cell in root.iter(f"{{{main}}}c"):
+                    if cell.get("t") != "inlineStr":
+                        continue
+                    inline = cell.find(f"{{{main}}}is")
+                    if inline is None:
+                        continue
+                    value = "".join(t.text or "" for t in inline.iter(f"{{{main}}}t"))
+                    if value not in indices:
+                        indices[value] = len(strings)
+                        strings.append(value)
+                    cell.remove(inline)
+                    cell.set("t", "s")
+                    ET.SubElement(cell, f"{{{main}}}v").text = str(indices[value])
+                    count += 1
+                data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif item.filename == "[Content_Types].xml":
+                root = ET.fromstring(data)
+                ET.SubElement(root, f"{{{cns}}}Override", {"PartName": "/xl/sharedStrings.xml",
+                    "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"})
+                data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif item.filename == "xl/_rels/workbook.xml.rels":
+                root = ET.fromstring(data)
+                ids = {node.get("Id") for node in root}
+                n = 1
+                while f"rId{n}" in ids:
+                    n += 1
+                ET.SubElement(root, f"{{{rns}}}Relationship", {"Id": f"rId{n}", "Target": "sharedStrings.xml",
+                    "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"})
+                data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            if item.filename != "xl/sharedStrings.xml":
+                out.writestr(item, data)
+        sst = ET.Element(f"{{{main}}}sst", count=str(count), uniqueCount=str(len(strings)))
+        for value in strings:
+            text = ET.SubElement(ET.SubElement(sst, f"{{{main}}}si"), f"{{{main}}}t")
+            if value != value.strip():
+                text.set(xml_space, "preserve")
+            text.text = value
+        out.writestr("xl/sharedStrings.xml", ET.tostring(sst, encoding="utf-8", xml_declaration=True))
+    return out_buffer.getvalue()
+
+
+def export_dolphin_template(df, template):
+    """Exact 37-column Sheet1, retaining original styles without retaining sample values."""
+    if isinstance(template, (str, Path)):
+        workbook = load_workbook(template, keep_links=False)
+    elif isinstance(template, bytes):
+        workbook = load_workbook(io.BytesIO(template), keep_links=False)
+    else:
+        template.seek(0)
+        workbook = load_workbook(template, keep_links=False)
+    if workbook.sheetnames != ["Sheet1"]:
+        raise ValueError("Dolphin template must have exactly one worksheet, Sheet1")
+    sheet = workbook["Sheet1"]
+    headers = [sheet.cell(1, i).value for i in range(1, 38)]
+    if headers != DOLPHIN_HEADERS or any(sheet.cell(1, i).value is not None for i in range(38, sheet.max_column + 1)):
+        raise ValueError("Dolphin template must retain the exact approved 37 headers")
+    styles = [copy(sheet.cell(2, i)._style) for i in range(1, 38)]
+    height = sheet.row_dimensions[2].height
+    # Delete old sample rows and their comments/hyperlinks. Keep headers and styles.
+    if sheet.max_row > 1:
+        sheet.delete_rows(2, sheet.max_row - 1)
+    for row_index, row in enumerate(df.to_dict("records"), 2):
+        if height:
+            sheet.row_dimensions[row_index].height = height
+        for col, field in enumerate(DOLPHIN_FIELDS, 1):
+            cell = sheet.cell(row_index, col)
+            cell._style = styles[col - 1]
+            value = _string(row.get(field, ""))
+            if field in ("city", "district") and value == ".":
+                value = ""
+            if not value:
+                continue
+            if field in ("start_date", "end_date", "dob"):
+                try:
+                    parsed_date = datetime.strptime(value, "%d/%m/%Y")
+                except ValueError:
+                    continue  # invalid date remains visible in review; draft export blank
+                if is_date_format(cell.number_format):
+                    cell.value = parsed_date
+                    continue
+            cell.value = value
+            # Do not let user data beginning '=' become a spreadsheet formula.
+            cell.data_type = "s"
+    out = io.BytesIO()
+    workbook.save(out)
+    return _shared_strings(out.getvalue())
+
+
+def export_global_csv(df):
+    """Use legacy exporter; guard against spreadsheet formula execution on open."""
+    safe = df.copy().fillna("")
+    for col in safe.columns:
+        safe[col] = safe[col].map(_string)
+    result = export_old_portal(safe)
+    for col in result.columns:
+        result[col] = result[col].map(lambda v: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r")) else v)
+    return result.to_csv(index=False).encode("utf-8-sig")

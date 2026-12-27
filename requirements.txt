@@ -4,3 +4,6 @@ openpyxl
 pypdf
 pdfplumber
 XlsxWriter==3.2.9
+xlrd
+python-docx
+requests

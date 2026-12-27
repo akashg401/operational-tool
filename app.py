@@ -23,62 +23,86 @@ from copy import copy
 # -------------------------
 st.set_page_config(
     page_title="Operations Toolkit",
-    layout="centered",
-    initial_sidebar_state="auto"
+    page_icon="🧰",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
-
 
 st.markdown(
     """
     <style>
-    .stApp {
-        background-color: #f7f7f7;
-    }
-    .big-card {
-        border: 1px solid #e6e6e6;
-        border-radius: 12px;
-        padding: 28px;
-        text-align: center;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.05);
-        transition: transform .08s ease-in-out;
-    }
-    .big-card:hover { transform: translateY(-4px); }
-    .big-btn { font-size: 18px; padding: 10px 18px; border-radius: 8px; }
-    .muted { color: #6c757d; font-size: 13px; }
-    .footer { color: gray; text-align:center; margin-top: 18px; font-size:13px; }
+      .stApp { background: #F3F6FA; }
+      .block-container {
+          max-width: 1320px;
+          padding-top: 2rem;
+          padding-bottom: 2rem;
+      }
+      [data-testid="stSidebar"] {
+          border-right: 1px solid #D8E1EC;
+      }
+      [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+          gap: .38rem;
+      }
+      [data-testid="stSidebar"] .stButton button {
+          justify-content: flex-start;
+          min-height: 2.6rem;
+          text-align: left;
+          padding-inline: .85rem;
+      }
+      [data-testid="stVerticalBlockBorderWrapper"] {
+          background: #FFFFFF;
+          border-radius: .85rem;
+      }
+      .tool-hero {
+          border: 1px solid #D8E1EC;
+          border-top: 4px solid #0F766E;
+          background: #FFFFFF;
+          border-radius: 1rem;
+          padding: 1.4rem 1.6rem;
+          margin-bottom: .75rem;
+      }
+      .tool-hero .eyebrow {
+          font-size: .75rem;
+          letter-spacing: .12em;
+          font-weight: 700;
+          text-transform: uppercase;
+          color: #0F766E;
+      }
+      .tool-hero h1 {
+          font-size: clamp(1.8rem, 4vw, 2.6rem);
+          margin: .3rem 0 .45rem;
+          padding: 0;
+          color: #162C45;
+          line-height: 1.16;
+      }
+      .tool-hero p {
+          margin: 0;
+          color: #475569;
+          max-width: 55rem;
+          font-size: .98rem;
+          line-height: 1.52;
+      }
+      .tool-kicker {
+          font-size: .78rem;
+          font-weight: 700;
+          letter-spacing: .06em;
+          color: #0F766E;
+          text-transform: uppercase;
+      }
+      .footer {
+          color: #475569;
+          text-align: center;
+          margin-top: 1.25rem;
+          font-size: .82rem;
+      }
+      @media (max-width: 640px) {
+          .block-container { padding-top: 1.5rem; padding-inline: 1rem; }
+          .tool-hero { padding: 1rem; }
+      }
     </style>
     """,
     unsafe_allow_html=True,
 )
-
-st.markdown("""
-<style>
-.block-container {
-    padding-top: 2.5rem;
-    padding-bottom: 0.5rem;
-}
-
-h2, h3 {
-    margin-bottom: 0.8rem;
-}
-
-div[data-testid="stVerticalBlock"] {
-    gap: 0.6rem;
-}
-</style>
-""", unsafe_allow_html=True)
-
-# Tooltip in title
-st.markdown(
-    """
-    <h1 title="Made by AG with ❤️">
-    🚀 Operations Toolkit
-    </h1>
-    """,
-    unsafe_allow_html=True
-)
-
-
 
 # -------------------------
 # Navigation + session
@@ -118,6 +142,55 @@ def go_report_merger():
 
 def go_policy():
     st.session_state["page"] = "policy"
+
+def navigate(page):
+    st.session_state["page"] = page
+
+
+# Keep a single source of truth for navigation so shortcuts, home cards and
+# sidebar controls all reflect the active screen immediately on a rerun.
+NAV_GROUPS = (
+    ("Workspace", (
+        ("home", "Overview"),
+        ("assistant", "Operations Assistant"),
+        ("intake", "Universal Passenger Intake"),
+    )),
+    ("Policy operations", (
+        ("csv", "Portal Data Formatter"),
+        ("policy", "Policy Downloader"),
+        ("report_merger", "Policy Report Merger"),
+    )),
+    ("Document tools", (
+        ("split", "Split PDF"),
+        ("merge", "Merge PDF"),
+    )),
+)
+NAV_LABELS = {route: label for _, routes in NAV_GROUPS for route, label in routes}
+
+if st.session_state["page"] not in NAV_LABELS:
+    st.session_state["page"] = "home"
+
+with st.sidebar:
+    st.markdown("### 🧰 Operations Toolkit")
+    st.caption("WORKSPACE")
+    for group, routes in NAV_GROUPS:
+        if group.strip().lower() != "workspace":
+            st.caption(group.upper())
+        for route, label in routes:
+            st.button(
+                label,
+                key=f"navigation_{route}",
+                type="primary" if st.session_state["page"] == route else "secondary",
+                use_container_width=True,
+                on_click=navigate,
+                args=(route,),
+            )
+    st.divider()
+    st.caption("Use the tool that matches your input and review the generated files before exporting.")
+    st.caption("Made by AG")
+
+if st.session_state["page"] != "home":
+    st.caption(f"Operations Toolkit  /  {NAV_LABELS[st.session_state['page']]}")
 
 # -------------------------
 # Helper functions (generic)
@@ -214,20 +287,9 @@ def build_highlighted_excel(
     # ----------------------------
     
     if portal_key == "new":
-        with pd.ExcelWriter(
-            output,
-            engine="xlsxwriter"
-        ) as writer:
-
-            df.to_excel(
-                writer,
-                sheet_name="Dolphin Upload",
-                index=False
-            )
-
-        output.seek(0)
-
-        return output.getvalue()
+        from modules.universal_intake import DOLPHIN_HEADERS, DOLPHIN_FIELDS, export_dolphin_template
+        canonical = df.rename(columns=dict(zip(DOLPHIN_HEADERS, DOLPHIN_FIELDS)))
+        return export_dolphin_template(canonical, Path(__file__).resolve().parent / "assets" / "dolphin-template.xlsx")
 
     # ----------------------------
     # GLOBAL PORTAL
@@ -684,9 +746,11 @@ def extract_invoice_metadata(pdf, start_idx: int, end_idx: int) -> Tuple[str, in
 # -------------------------
 
 def run_csv_formatter():
-    st.header("📄 Format Portal File")
+    st.header("Portal Data Formatter")
+    st.caption("Upload an Excel workbook, configure shared values, review the result, and export.")
     st.button("⬅️ Back to Home", on_click=go_home)
 
+    st.subheader("1 · Select your input and portal")
     uploaded_file = st.file_uploader(
         "Upload Excel File",
         type=["xlsx", "xls"]
@@ -717,7 +781,7 @@ def run_csv_formatter():
         ["Dolphin portal", "Global portal"]
     )
 
-    st.subheader("Batch Splitter")
+    st.subheader("2 · Output options")
 
     split_batches = st.checkbox(
     "Split Into Batches",
@@ -734,13 +798,14 @@ def run_csv_formatter():
             step=1
         )
 
-    st.subheader("Global Defaults (Optional)")
+    st.subheader("3 · Common passenger details (optional)")
+    st.caption("These shared details are applied by the formatter when the corresponding passenger values are missing.")
 
-    global_start_date = st.date_input("Global Start Date",value=date.today(),format="DD/MM/YYYY")
+    global_start_date = st.date_input("Common start date",value=None,format="DD/MM/YYYY")
 
-    global_end_date = st.date_input("Global End Date",value=global_start_date,min_value=global_start_date,format="DD/MM/YYYY")
+    global_end_date = st.date_input("Common end date",value=None,min_value=global_start_date,format="DD/MM/YYYY")
 
-    global_address = st.text_area("Global Address")
+    global_address = st.text_area("Common address")
     global_cr = st.text_input("CR Reference Number")
     include_source_sheet = st.checkbox( 
         "Include Source Sheet Name (Reference Only)", 
@@ -752,8 +817,17 @@ def run_csv_formatter():
             ) 
         )
 
+    import hashlib
+    settings_signature = (
+        hashlib.sha256(uploaded_file.getvalue()).hexdigest() if uploaded_file else None,
+        portal_type, split_batches, batch_size, str(global_start_date), str(global_end_date),
+        global_address, global_cr, include_source_sheet,
+    )
+    if st.session_state.get("csv_formatter_signature") != settings_signature:
+        st.session_state.pop("csv_formatter_result", None)
+        st.session_state["csv_formatter_signature"] = settings_signature
     if uploaded_file:
-        if st.button("Process File"):
+        if st.button("Process File", type="primary"):
 
             with st.spinner(
                 "Formatting data and validating records..."
@@ -761,9 +835,9 @@ def run_csv_formatter():
 
                 with tempfile.NamedTemporaryFile(
                     delete=False,
-                    suffix=".xlsx",
+                    suffix=Path(uploaded_file.name).suffix,
                 ) as tmp:
-                    tmp.write(uploaded_file.read())
+                    tmp.write(uploaded_file.getvalue())
                     input_path = tmp.name
 
                 try:
@@ -774,8 +848,6 @@ def run_csv_formatter():
                         "Global portal": "old",
                     }[portal_type]
 
-                    from pathlib import Path
-
                     original_file_name = (
                         Path(uploaded_file.name).stem.replace(" ", "_")
                     )
@@ -784,8 +856,8 @@ def run_csv_formatter():
                         input_path,
                         pin_master_path=pin_master_path,
                         portal_type=portal_key,
-                        global_start_date=global_start_date.strftime("%d/%m/%Y"),
-                        global_end_date=global_end_date.strftime("%d/%m/%Y"),
+                        global_start_date=global_start_date.strftime("%d/%m/%Y") if global_start_date else None,
+                        global_end_date=global_end_date.strftime("%d/%m/%Y") if global_end_date else None,
                         global_address=global_address or None,
                         global_cr=global_cr or None,
                         include_source_sheet=include_source_sheet,
@@ -891,7 +963,8 @@ def run_csv_formatter():
 
                 st.write(batch["name"])
 
-        st.subheader("Preview")
+        st.subheader("4 · Review and export")
+        st.caption("Preview of the first five records. Check the separate error report before uploading the portal file.")
         st.dataframe(final_export.head(), use_container_width=True)
 
 
@@ -928,24 +1001,11 @@ def run_csv_formatter():
 
                 if portal_key == "new":
 
-                    output = io.BytesIO()
-
-                    with pd.ExcelWriter(
-                        output,
-                        engine="xlsxwriter"
-                    ) as writer:
-
-                        batch["data"].to_excel(
-                            writer,
-                            sheet_name="Dolphin Upload",
-                            index=False
-                        )
-
-                    output.seek(0)
+                    batch_output = build_highlighted_excel(batch["data"], pd.DataFrame(), "new")
 
                     st.download_button(
                         label=batch["name"],
-                        data=output.getvalue(),
+                        data=batch_output,
                         file_name=batch["name"],
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                     )
@@ -971,136 +1031,106 @@ def run_csv_formatter():
 
 
 # -------------------------
-# Home page
+# Home workspace
 # -------------------------
+def tool_card(route, title, description, input_type, output_type):
+    with st.container(border=True):
+        st.markdown(f"#### {title}")
+        st.write(description)
+        st.caption(f"Input · {input_type}  |  Output · {output_type}")
+        st.button(
+            f"Open {title}",
+            key=f"home_{route}",
+            use_container_width=True,
+            on_click=navigate,
+            args=(route,),
+            type="primary" if route in ("assistant", "intake") else "secondary",
+        )
+
+
 if st.session_state["page"] == "home":
-
-    # st.markdown("## 🚀 ASEGO Operations Toolkit")
-
-    st.caption(
-        "Automation tools for policy operations, downloads and reporting."
-    )
-
-    
-
-    # col1, col2, col3 = st.columns(3)
-
-    # #
-    # with col1:
-    #     st.metric(
-    #         "Tools Available",
-    #         "5"
-    #     )
-
-    # with col2:
-    #     st.metric(
-    #         "Version",
-    #         "1.0"
-    #     )
-
-    # with col3:
-    #     st.metric(
-    #         "Status",
-    #         "Ready"
-    #     )
-    # #
-
-    
-    st.markdown("### ⚙️ Operations Tools")
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-
-        st.button(
-            "📊 Format CSV",
-            use_container_width=True,
-            on_click=go_csv
-        )
-
-        st.caption(
-            "Format Excel data into portal-ready files."
-        )
-
-    with col2:
-
-        st.button(
-            "⬇️ Download PDFs",
-            use_container_width=True,
-            on_click=go_policy
-        )
-
-        st.caption(
-            "Download issued policy PDFs."
-        )
-
-    with col3:
-
-        st.button(
-            "🔀 Merge Policy Reports",
-            use_container_width=True,
-            on_click=go_report_merger
-        )
-
-        st.caption(
-            "Merge multiple policy reports into one file."
-        )
-
-
-
-    st.markdown("### 📄 Document Tools")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        st.button(
-            "🪓 Split PDF",
-            use_container_width=True,
-            on_click=go_split
-        )
-
-        st.caption(
-            "Split combined PDFs into individual policy PDFs."
-        )
-
-    with col2:
-
-        st.button(
-            "📎 Merge PDF",
-            use_container_width=True,
-            on_click=go_merge
-        )
-
-        st.caption(
-            "Merge multiple PDFs into a single file."
-        )
-
-    st.markdown("---")
-
-    # st.markdown(
-    #     """
-    #     #### Current Modules
-
-    #     ✅ PDF Splitter  
-    #     ✅ PDF Merger  
-    #     ✅ CSV Formatter  
-    #     ✅ Policy Downloader  
-    #     ✅ Policy Report Merger  
-    #     """
-    # )
-
     st.markdown(
-        "<div class='footer'>Made by AG with ❤️</div>",
-        unsafe_allow_html=True
+        """
+        <section class="tool-hero">
+            <div class="eyebrow">Your operations workspace</div>
+            <h1>Less manual work. More accurate outputs.</h1>
+            <p>Intake passenger details, format insurance data for portals, consolidate reports,
+            and generate the documents you need in one place.</p>
+        </section>
+        """,
+        unsafe_allow_html=True,
     )
+
+    st.markdown("### Start a workflow")
+    assistant_col, intake_col = st.columns(2, gap="medium")
+    with assistant_col:
+        tool_card(
+            "assistant", "Operations Assistant",
+            "Ask for a task in plain language and get guided to the right workflow.",
+            "Task instruction", "Guided workflow",
+        )
+    with intake_col:
+        tool_card(
+            "intake", "Universal Passenger Intake",
+            "Collect information from different passenger sources, review records and prepare the portal file.",
+            "Excel, Word or text", "Reviewed passenger workbook",
+        )
+
+    st.markdown("### Policy operations")
+    formatter_col, downloader_col, merger_col = st.columns(3, gap="medium")
+    with formatter_col:
+        tool_card(
+            "csv", "Portal Data Formatter",
+            "Format and validate Excel passenger records for Dolphin or Global portal upload.",
+            "Excel workbook", "Portal file + QC report",
+        )
+    with downloader_col:
+        tool_card(
+            "policy", "Policy Downloader",
+            "Download issued policy PDFs individually or group them by hub.",
+            "Policy report", "ZIP + failure report",
+        )
+    with merger_col:
+        tool_card(
+            "report_merger", "Policy Report Merger",
+            "Combine multiple policy reports into a single Excel workbook.",
+            "Excel reports", "Combined report",
+        )
+
+    st.markdown("### Document tools")
+    split_col, merge_col = st.columns(2, gap="medium")
+    with split_col:
+        tool_card(
+            "split", "Split PDF",
+            "Split combined policies or invoices and download the individual files.",
+            "Merged PDF", "ZIP of PDF files",
+        )
+    with merge_col:
+        tool_card(
+            "merge", "Merge PDF",
+            "Combine separate PDF files into one document in upload order.",
+            "Multiple PDFs", "Merged PDF",
+        )
+
+    st.divider()
+    st.caption("Operations Toolkit · Made by AG")
+
+# The new modules are loaded only when their respective pages are opened.
+if st.session_state["page"] == "intake":
+    from modules.intake_ui import render_intake
+    render_intake()
+
+if st.session_state["page"] == "assistant":
+    from modules.assistant_ui import render_assistant
+    render_assistant()
 
 
 # -------------------------
 # Split page
 # -------------------------
 if st.session_state["page"] == "split":
-    st.markdown("### Split PDFs")
+    st.header("Split PDF")
+    st.caption("Upload a combined policy or invoice PDF, choose a splitting method and export the result.")
     st.button("⬅️ Back to Home", on_click=go_home)
 
     split_feature = st.radio(
@@ -1505,7 +1535,8 @@ if st.session_state["page"] == "split":
 # Merge page
 # -------------------------
 if st.session_state["page"] == "merge":
-    st.markdown("### Merge PDFs")
+    st.header("Merge PDF")
+    st.caption("Upload PDF files in the order they should appear in the combined document.")
     st.button("⬅️ Back to Home", on_click=go_home)
 
     uploaded_files = st.file_uploader(
@@ -1574,7 +1605,8 @@ if st.session_state["page"] == "csv":
 # -------------------------
 if st.session_state["page"] == "policy":
 
-    st.markdown("### Policy Downloader")
+    st.header("Policy Downloader")
+    st.caption("Upload a policy report, review its links, and download the PDF bundle.")
 
     st.button(
         "⬅️ Back to Home",
@@ -1721,7 +1753,8 @@ if st.session_state["page"] == "policy":
 # -------------------------
 if st.session_state["page"] == "report_merger":
 
-    st.markdown("### Policy Report Merger")
+    st.header("Policy Report Merger")
+    st.caption("Combine Excel policy reports and review the merged record count before downloading.")
 
     st.button(
         "⬅️ Back to Home",
