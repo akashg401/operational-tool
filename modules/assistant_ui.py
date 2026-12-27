@@ -1,7 +1,116 @@
 """Chat-native operations assistant: one message composer, all files in chat."""
+import re
+
+import pandas as pd
 import streamlit as st
 from modules.assistant_dialog import new_task,advance
 
+
+
+_FIELD_LABELS = {
+    'dob': 'Date of Birth',
+    'full_name': 'Passenger Name',
+    'start_date': 'Travel Start Date',
+    'end_date': 'Travel End Date',
+    'passport_number': 'Passport Number',
+    'mobile_number': 'Mobile Number',
+    'pincode': 'PIN Code',
+    'email': 'Email Address',
+    'nominee_relation': 'Nominee Relationship',
+    'cr_reference': 'CR Reference Number',
+    'address_line_1': 'Address',
+    'address_line_2': 'Address 2',
+    'ifsc_code': 'IFSC Code',
+    'input': 'Input',
+    'duplicate': 'Duplicate Check',
+    'unmapped': 'Unmapped Field',
+}
+
+
+def _issue_text(value):
+    """Normalize missing display values without exposing record values."""
+    if value is None or pd.isna(value):
+        return ''
+    return str(value).strip()
+
+
+def _markdown_text(value):
+    # Filenames and source labels are not markdown. Escape formatting/link
+    # syntax so an attached file cannot introduce unwanted markup into chat.
+    return re.sub(r'([\\`*_{}\[\]()#+.!<>|~-])', lambda match: chr(92) + match.group(0), str(value))
+
+
+def issue_display_rows(issues):
+    """Only display issue reason, field and provenance, never passenger data."""
+    result = {'error': [], 'warning': [], 'info': [], 'processing': []}
+    if issues is None or not hasattr(issues, 'empty') or issues.empty:
+        return result
+    for row in issues.to_dict('records'):
+        severity = _issue_text(row.get('severity')).lower()
+        if severity not in ('error', 'warning', 'info'):
+            severity = 'processing'
+        reason = _issue_text(row.get('issue')) or _issue_text(row.get('reason')) or 'Review source.'
+        field = _issue_text(row.get('field'))
+        field = _FIELD_LABELS.get(field, field.replace('_', ' ').title()) or 'Source'
+        output_row = _issue_text(row.get('row_index'))
+        try:
+            n = float(output_row)
+            passenger = int(n) if n.is_integer() and n > 0 else None
+        except (ValueError, OverflowError):
+            passenger = None
+        location = f'Passenger {passenger} · output row {passenger + 1}' if passenger is not None else ''
+        parts = []
+        for key in ('source_file', 'source_sheet_name'):
+            value = _issue_text(row.get(key))
+            if value and value not in parts:
+                parts.append(value)
+        source_row = _issue_text(row.get('source_row'))
+        if source_row:
+            parts.append(f'Source row/line {source_row}')
+        result[severity].append({
+            'Row': location,
+            'Field': field,
+            'Issue': reason,
+            'Source': ' · '.join(parts),
+        })
+    return result
+
+
+def _draw_issue_rows(rows):
+    if len(rows) <= 12:
+        for row in rows:
+            title = ' · '.join(part for part in (row['Row'], row['Field']) if part)
+            st.markdown(f"- **{_markdown_text(title)}:** {_markdown_text(row['Issue'])}")
+            if row['Source']:
+                st.caption(f"Source: {_markdown_text(row['Source'])}")
+    else:
+        # Every issue remains visible in the chat response. For big batches,
+        # use a directly visible, scrollable table instead of hundreds of
+        # individually rendered elements.
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.caption('Scroll the issue table to review every entry.')
+
+
+def _draw_issues(message):
+    issue_frames = [message.get('issues'), message.get('additional_issues')]
+    grouped = {'error': [], 'warning': [], 'info': [], 'processing': []}
+    for frame in issue_frames:
+        for category, rows in issue_display_rows(frame).items():
+            grouped[category].extend(rows)
+    for category, label, notice in (
+        ('error', 'Errors', st.error),
+        ('warning', 'Warnings', st.warning),
+        ('processing', 'Processing issues', st.warning),
+    ):
+        rows = grouped[category]
+        if rows:
+            notice(f'{label} ({len(rows)}) — review before using the output.')
+            _draw_issue_rows(rows)
+    info = grouped['info']
+    if info:
+        with st.expander(f'Information and automatic defaults ({len(info)})', expanded=False):
+            st.caption('These notices are separate from errors and warnings.')
+            _draw_issue_rows(info)
 
 def _draw(message,index):
     role=message['role']
@@ -11,6 +120,7 @@ def _draw(message,index):
             for name in message.get('attachments',[]):st.caption('📎 '+name)
             return
         st.markdown(message.get('message',''))
+        _draw_issues(message)
         preview=message.get('preview')
         if preview is not None and hasattr(preview,'empty') and not preview.empty:
             with st.expander('Review output preview',expanded=False):st.dataframe(preview.head(40),use_container_width=True,hide_index=True)
@@ -33,6 +143,12 @@ def quick_choices(state, history):
         return [('Dolphin XLSX','Dolphin'),('Global CSV','Global')]
     if waiting=='hub_wise':
         return [('Hub-wise','hub-wise'),('One folder','flat')]
+    if waiting=='chain_download':
+        return [('Download merged Excel','download merged workbook'),('Download policy PDFs','download policy PDFs')]
+    if waiting=='chain_partial':
+        return [('Continue with merged report','continue with merged report'),('New task','new task')]
+    if waiting=='chain_retry':
+        return [('Retry','retry'),('New task','new task')]
     if waiting=='confirm_route':
         return [('Yes, confirm','yes'),('No, choose another','no')]
     if waiting=='split_mode':

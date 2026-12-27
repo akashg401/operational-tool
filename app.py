@@ -363,6 +363,8 @@ def build_highlighted_excel(
         )
 
         worksheet = writer.book[sheet_name]
+        from modules.excel_view import reset_sheet_view
+        reset_sheet_view(worksheet)
 
 
 

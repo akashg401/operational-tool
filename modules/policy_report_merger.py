@@ -3,6 +3,7 @@ import re
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
+from modules.excel_view import reset_sheet_view
 
 
 COLUMN_ALIASES = {
@@ -167,6 +168,7 @@ def export_merged_report(df):
             if isinstance(url, str) and url.startswith(("http://", "https://")):
                 ws.cell(row=row_idx, column=policy_path_col).hyperlink = url
 
+    reset_sheet_view(ws)
     wb.save(output)
     output.seek(0)
     return output.getvalue()

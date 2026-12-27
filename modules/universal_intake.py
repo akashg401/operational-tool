@@ -18,6 +18,7 @@ import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.styles.numbers import is_date_format
 
+from modules.excel_view import reset_sheet_view
 from modules.pax.config import CANONICAL_COLUMNS, DEFAULT_VALUES, HEADER_MAPPING, RELATIONSHIP_MAP
 from modules.pax.exporter import export_old_portal
 from modules.pax.normalizer import normalize_date
@@ -1024,6 +1025,7 @@ def export_dolphin_template(df, template):
             cell.value = value
             # Do not let user data beginning '=' become a spreadsheet formula.
             cell.data_type = "s"
+    reset_sheet_view(sheet)
     out = io.BytesIO()
     workbook.save(out)
     return _shared_strings(out.getvalue())

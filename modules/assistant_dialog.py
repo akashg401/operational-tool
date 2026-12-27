@@ -17,7 +17,7 @@ MAX_TEXT=150_000
 
 
 def new_task():
-    return {'route':None,'files':[],'pasted':'','options':{},'awaiting':None,'suggested_route':None,'completed':False,'records':None,'issues':None}
+    return {'route':None,'files':[],'pasted':'','options':{},'awaiting':None,'suggested_route':None,'completed':False,'records':None,'issues':None,'chain':None,'last_artifact':None}
 
 
 def _reply(message, **extra):
@@ -159,6 +159,242 @@ def _append_turn(state, text, attachments, data, command):
     return result
 
 
+# Compatible two-step workflows only; never let a model invent an action chain.
+_CHAIN_SEPARATOR = re.compile(
+    r"\s*(?:\band then\b|\bthen\b|\bfollowed by\b|\bafter that\b|"
+    r"\band\s+(?=(?:download|export|save|split|merge|convert|format|send|email|issue|cancel|pay)\b))\s*",
+    re.I,
+)
+
+
+def _download_kind(command, first="report_merger"):
+    text = " ".join(command.casefold().split())
+    if not re.search(r"\b(?:download|export|save|get|give|return)\b", text):
+        return None
+    if first == "report_merger" and re.search(r"\b(?:policies|policy pdfs?|pdfs?|policy documents|issued polic\w*)\b", text):
+        return "policy"
+    if re.search(r"\b(?:xlsx|excel|workbooks?|reports?|csv|merged file)\b", text):
+        return "return"
+    if first in ("merge", "intake"):
+        return "return"
+    return "clarify"
+
+
+def _first_chain_route(command, attachments):
+    low = command.casefold()
+    merge = bool(re.search(r"\b(?:merge|combine|consolidate|append)\b", low))
+    intake = bool(re.search(r"\b(?:passengers?|pax|portal|dolphin|global|omp)\b", low))
+    if merge and not intake and re.search(r"\b(?:excels?|xlsx|workbooks?|reports?|issuance|assistance programme)\b", low):
+        return "report_merger"
+    if merge and not intake and re.search(r"\b(?:pdfs?|documents?)\b", low):
+        return "merge"
+    if merge and not intake and attachments and all(Path(n).suffix.lower()==".xlsx" for n,_ in attachments):
+        return "report_merger"
+    if merge and not intake and attachments and all(Path(n).suffix.lower()==".pdf" for n,_ in attachments):
+        return "merge"
+    route, notice = classify(command)
+    return route.key if route else None
+
+
+def _chain_request(command, attachments):
+    pieces = [part.strip(" ;,") for part in _CHAIN_SEPARATOR.split(command) if part.strip(" ;,")]
+    if len(pieces) < 2:
+        return None
+    if not re.search(r"\b(?:merge|combine|consolidate|append|format|convert|prepare|extract|download|split|export)\b", pieces[0], re.I):
+        return None
+    if len(pieces) != 2:
+        return {"error":"I can run two compatible operations in sequence. Try: merge Excel policy reports, then download policy PDFs hub-wise."}
+    first = _first_chain_route(pieces[0], attachments)
+    if first is None:
+        return {"error":"I couldn't identify the first step. Specify merge Excel policy reports, format passenger intake, or merge PDFs."}
+    next_action = _download_kind(pieces[1], first)
+    if first == "merge" and re.search(r"\b(?:split|separate|divide)\b", pieces[1], re.I):
+        next_action = "split"
+    if next_action is None or first not in ("report_merger", "merge", "intake"):
+        return {"error":"That sequence is not supported safely in one command. I can merge policy reports then download their PDFs, merge PDFs then split them, or prepare passenger intake then export it."}
+    return {"first":first,"next":next_action}
+
+
+def _artifact(result, route):
+    """Select an actual result document, never a processing issue CSV."""
+    for out in result.get("outputs", []):
+        mime = out.get("mime", "")
+        name = out.get("name", "")
+        if route == "report_merger" and mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+            return name, out["data"], mime
+        if route == "merge" and mime == "application/pdf":
+            return name, out["data"], mime
+        if route in ("policy", "split") and mime == "application/zip":
+            return name, out["data"], mime
+    return None
+
+
+def _artifact_result(artifact, message):
+    name, data, mime = artifact
+    return _reply(message, outputs=[{"name":name, "data":data, "mime":mime}])
+
+
+def _join_results(first, second):
+    if first is None:
+        return second
+    outputs = list(first.get("outputs", []))
+    used = {o["name"].casefold() for o in outputs}
+    for output in second.get("outputs", []):
+        out=output.copy()
+        original=out["name"]
+        if original.casefold() in used:
+            stem=Path(original).stem; suffix=Path(original).suffix
+            number=2
+            while f"{stem}_{number}{suffix}".casefold() in used:
+                number+=1
+            out["name"]=f"{stem}_{number}{suffix}"
+        used.add(out["name"].casefold()); outputs.append(out)
+    result=first.copy(); result.update(second); result["outputs"]=outputs
+    if second.get("preview") is None: result["preview"]=first.get("preview")
+    result["message"]=first["message"]+"\n\n"+second["message"]
+    return result
+
+
+def _chain_prompt(state, key, message, result=None):
+    state["awaiting"]=key
+    return _join_results(result, _reply(message))
+
+
+def _chain_finish(state):
+    state["chain"]=None
+    state["completed"]=True
+    state["awaiting"]=None
+    state["files"]=[]
+    state["pasted"]=""
+
+
+def _execute_chain_step(executor, route, files, pasted, options):
+    if executor is None:
+        from modules.assistant_actions import execute_action
+        executor=execute_action
+    return executor(route, files, pasted, options)
+
+
+def _chain_continue(state, text, attachments, data=False, executor=None):
+    chain=state["chain"]
+    first=chain["first"]
+    old_waiting=state.get("awaiting")
+    options=state["options"]
+    _parse_options(text, options, old_waiting, instruction=text.splitlines()[0] if data else text)
+    first_result=None
+    if chain["stage"]=="first":
+        err=_add_files(state, attachments)
+        if err: return _reply(err)
+        if first=="intake" and data: state["pasted"]=(state["pasted"]+"\n"+text).strip()
+        invalid=[n for n,_ in state["files"] if Path(n).suffix.lower() not in SUPPORTED[first]]
+        if invalid:
+            state["files"]=[(n,b) for n,b in state["files"] if n not in invalid]
+            return _chain_prompt(state,"files","These attachments do not match the first step: "+", ".join(invalid)+". Upload the required file type; other inputs remain attached.")
+        if first=="intake" and "portal" not in options:
+            return _chain_prompt(state,"portal","Which output format should I prepare: Dolphin XLSX or Global CSV?")
+        if first in ("report_merger","merge") and len(state["files"])<2:
+            noun="policy-report Excel workbooks" if first=="report_merger" else "PDFs"
+            return _chain_prompt(state,"files",f"Attach at least two {noun}. I will keep the intermediate result and continue the second step in this chat.")
+        if first=="intake" and not state["files"] and not state["pasted"]:
+            return _chain_prompt(state,"files","Attach passenger files or paste labeled data here.")
+        try:
+            first_result=_execute_chain_step(executor, first, state["files"], state["pasted"], options)
+        except Exception as exc:
+            return _chain_prompt(state,"files",f"The first step failed ({type(exc).__name__}). Inputs remain attached; check them or retry.")
+        if first=="intake":
+            rec=first_result.get("records")
+            if rec is None or len(rec)==0:
+                return _chain_prompt(state,"files","No passenger records were found. Attach clearer sources and retry.",first_result)
+            state["records"]=rec; state["issues"]=first_result.get("issues")
+            _chain_finish(state)
+            first_result["message"]+="\n\nYou can correct rows or add more files to this same passenger batch."
+            return first_result
+        artifact=_artifact(first_result,first)
+        if artifact is None:
+            return _chain_prompt(state,"files","The first step did not produce a merged file. I will not perform the second step until it succeeds.",first_result)
+        state["last_artifact"]=artifact; chain["artifact"]=artifact
+        state["files"]=[]; state["pasted"]=""
+        chain["stage"]="second"
+        issues=first_result.get("issues")
+        chain["partial"]=issues is not None and not getattr(issues,"empty",True)
+        state["last_artifact_partial"]=chain["partial"]
+        state["awaiting"]=None
+    else:
+        if attachments:
+            return _reply("This chain is waiting on the merged intermediate file. To use another attachment, type New task first; the merged workbook remains available.")
+        if old_waiting=="chain_partial":
+            if not re.fullmatch(r"\s*(?:yes|confirm|continue|proceed)(?:\s+(?:please|with (?:the )?(?:merged report|merged file|available report|partial report)))?\s*[.!]?\s*",text,re.I):
+                return _chain_prompt(state,"chain_partial","Please confirm whether to continue with the available merged file, or start a New task.")
+            chain["partial"]=False
+        elif old_waiting=="chain_retry":
+            if not re.fullmatch(r"\s*(?:retry|try again|continue)(?:\s+please)?\s*[.!]?\s*",text,re.I):
+                return _chain_prompt(state,"chain_retry","Reply Retry to use the existing intermediate file, or New task.")
+        elif old_waiting=="chain_download":
+            selected=_download_kind(text,first)
+            if selected not in ("return","policy"):
+                return _chain_prompt(state,"chain_download","Choose Download merged Excel or Download policy PDFs. The merged file is retained.")
+            chain["next"]=selected
+        state["awaiting"]=None
+
+    next_action=chain["next"]
+    artifact=chain["artifact"]
+    if next_action=="clarify":
+        return _chain_prompt(state,"chain_download","The merged Excel is available here. Should I return just that merged workbook, or download the policy PDFs linked inside it?",first_result)
+    if next_action=="return":
+        _chain_finish(state)
+        if first_result is not None:
+            first_result["message"]+="\n\nYour merged file is ready to download."
+            return first_result
+        return _artifact_result(artifact,"Here is the same merged file. No further download from policy links was performed.")
+    if chain.get("partial"):
+        return _chain_prompt(state,"chain_partial","The first step produced a partial merge. Continue using only the records/pages included in the merged file, or start a New task?",first_result)
+    if next_action=="policy" and "hub_wise" not in options:
+        return _chain_prompt(state,"hub_wise","Should I download the policy PDFs hub-wise, or place them in one flat folder? I will use the merged report already created.",first_result)
+    if next_action=="split":
+        if "split_mode" not in options:
+            return _chain_prompt(state,"split_mode","How should I split the merged PDF: a fixed page count, travel protection card, or invoice trigger?",first_result)
+        if options["split_mode"]=="invoice" and not options.get("trigger"):
+            return _chain_prompt(state,"trigger","What text identifies the start of each invoice?",first_result)
+    try:
+        result=_execute_chain_step(executor,next_action,[(artifact[0],artifact[1])],"",options)
+    except Exception as exc:
+        return _chain_prompt(state,"chain_retry",f"The next step failed ({type(exc).__name__}). The intermediate file is retained. Reply Retry to try again.",first_result)
+    if _artifact(result,next_action) is None:
+        return _chain_prompt(state,"chain_retry","The next step produced no downloadable archive. The merged file is retained; retry or start a New task.",_join_results(first_result,result))
+    _chain_finish(state)
+    result["message"]="Step 2 complete using the merged file. "+result["message"]
+    if first_result is None:
+        first_result=_artifact_result(artifact,"Step 1: merged file retained.")
+    return _join_results(first_result,result)
+
+
+def _start_chain(state, request, text, attachments, data, executor):
+    if request.get("error"):
+        return _reply(request["error"])
+    retained=state.get("files",[]) if not state.get("completed") and state.get("route") in (None,request["first"]) else []
+    attachments=tuple(retained)+tuple(attachments)
+    state.clear(); state.update(new_task())
+    state["route"]=request["first"]
+    state["chain"]={"first":request["first"],"next":request["next"],"stage":"first"}
+    return _chain_continue(state,text,attachments,data,executor)
+
+
+def _followup_chain(state, command, executor):
+    artifact=state.get("last_artifact")
+    first=state.get("route")
+    if not artifact or first not in ("report_merger","merge"):
+        return None
+    action=_download_kind(command,first)
+    if first=="merge" and re.search(r"^\s*(?:split|separate|divide)\b",command,re.I):
+        action="split"
+    if action is None:
+        return None
+    state["completed"]=False
+    state["chain"]={"first":first,"next":action,"stage":"second","artifact":artifact,
+                    "partial":state.get("last_artifact_partial",False)}
+    state["awaiting"]=None
+    return _chain_continue(state,command,(),False,executor)
+
 def advance(state, text='', attachments=(), executor=None):
     """Process one chat turn. An injected executor makes the dialog testable."""
     text=str(text or '').strip()
@@ -180,6 +416,14 @@ def advance(state, text='', attachments=(), executor=None):
     detected,notice=classify(command)
     if 'do not issue' in notice:
         return _reply(notice)
+    if state.get('chain'):
+        return _chain_continue(state,text,attachments,data,executor)
+    request=_chain_request(command,tuple(state.get('files',[]))+tuple(attachments))
+    if request:
+        return _start_chain(state,request,text,attachments,data,executor)
+    if state.get('completed') and not attachments and not data:
+        followup=_followup_chain(state,command,executor)
+        if followup is not None:return followup
     active=state.get('completed') and state.get('route')=='intake' and state.get('records') is not None
     if active:
         explicit_new=bool(re.search(r"\b(?:new|separate|fresh)\s+(?:task|batch|workbook|file)\b|\bstart over\b",command,re.I))
@@ -274,6 +518,12 @@ def advance(state, text='', attachments=(), executor=None):
         return result
     if result.get('outputs') or has_records:
         state['completed']=True;state['files']=[];state['pasted']=''
+        if route in ('report_merger','merge'):
+            artifact=_artifact(result,route)
+            if artifact:
+                state['last_artifact']=artifact
+                source_issues=result.get('issues')
+                state['last_artifact_partial']=source_issues is not None and not getattr(source_issues,'empty',True)
         if route=='intake':
             state['records']=result.get('records');state['issues']=result.get('issues')
             if state['records'] is not None and len(state['records']):

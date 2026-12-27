@@ -175,6 +175,7 @@ def append_intake_result(previous, previous_issues, files, pasted_text, options)
                              "record(s) are still available; try clearer files or paste the new details.")
         result["outputs"].extend(_issue_output(incoming_issues, "new_input_issues.csv"))
         result["append_failed"] = True
+        result["additional_issues"] = incoming_issues
         return result
     records, issues = combine_reviewed_intake(previous, incoming, previous_issues, incoming_issues)
     result = _export_with_batches(records, issues, options)
