@@ -119,11 +119,51 @@ def _explicit_correction(state, text):
     result['message']='Correction applied. '+result['message'];return result
 
 
+def _append_requested(command):
+    low=' '.join(command.casefold().split())
+    return bool(re.search(r"\b(?:add|append|include|insert)\b",low) and
+                (re.search(r"\b(?:more|same|batch|passengers?|pax|pdfs?|records?|files?|these|this|them|details)\b",low)
+                 or low in ('add','append','include')) or
+                re.search(r"\b(?:more passengers|more pdfs|same batch|combine with existing|add to existing)\b",low))
+
+
+def _append_turn(state, text, attachments, data, command):
+    """Maintain a reviewed intake batch through subsequent uploads and pastes."""
+    count=len(state['records'])
+    if not attachments and not data:
+        state['awaiting']='append_files'
+        return _reply(f'Your current batch has {count} passenger record(s). Attach the additional PDFs/Excel/Word files or paste more passenger details here; I will add them to the same workbook.')
+    # Use a temporary staging list; an invalid new file must not replace the
+    # active batch or remove any of its previously reviewed records.
+    staged=new_task()
+    err=_add_files(staged,attachments)
+    if err:
+        return _reply(f'{err} Your existing {count} passenger record(s) are unchanged.')
+    invalid=[name for name,_ in staged['files'] if Path(name).suffix.lower() not in SUPPORTED['intake']]
+    if invalid:
+        return _reply('Unsupported intake file(s): '+', '.join(invalid)+f'. Your existing {count} passenger record(s) are unchanged.')
+    from copy import deepcopy
+    options=deepcopy(state['options'])
+    _parse_options(text, options, instruction=command if data else text)
+    try:
+        from modules.assistant_actions import append_intake_result
+        result=append_intake_result(state['records'],state['issues'],staged['files'],text if data else '',options)
+    except Exception as exc:
+        state['awaiting']='append_files'
+        return _reply(f'I could not add these inputs ({type(exc).__name__}). Your existing {count} passenger record(s) are unchanged. Please retry the new files.')
+    if result.get('append_failed'):
+        state['awaiting']='append_files'
+    else:
+        state['records']=result['records'];state['issues']=result['issues'];state['options']=options
+        state['awaiting']=None
+    return result
+
+
 def advance(state, text='', attachments=(), executor=None):
     """Process one chat turn. An injected executor makes the dialog testable."""
     text=str(text or '').strip()
     if len(text)>MAX_TEXT:return _reply('The pasted text is too large. Attach it as a TXT/CSV or split it into smaller batches.')
-    if text.casefold() in ('clear','reset','start over','new task','cancel'):
+    if text.casefold() in ('clear','reset','start over','new task','new batch','start new batch','cancel') and not attachments:
         state.clear();state.update(new_task());return _reply('Ready for a new task. Type a command and attach files or paste data.')
     correction=_explicit_correction(state,text) if not attachments else None
     if correction is not None:return correction
@@ -140,6 +180,21 @@ def advance(state, text='', attachments=(), executor=None):
     detected,notice=classify(command)
     if 'do not issue' in notice:
         return _reply(notice)
+    active=state.get('completed') and state.get('route')=='intake' and state.get('records') is not None
+    if active:
+        explicit_new=bool(re.search(r"\b(?:new|separate|fresh)\s+(?:task|batch|workbook|file)\b|\bstart over\b",command,re.I))
+        if explicit_new:
+            state.clear();state.update(new_task())
+        else:
+            requested=_append_requested(command)
+            other_route=detected is not None and detected.key!='intake'
+            if requested or ((attachments or data) and not other_route):
+                return _append_turn(state,text,attachments,data,command)
+            if not other_route and re.search(r"\b(?:download|export|give|prepare)\b.*\b(?:current|final|latest|combined|all|excel|workbook|batch)\b",command,re.I):
+                from modules.assistant_actions import _export_with_batches
+                return _export_with_batches(state['records'],state['issues'],state['options'])
+            if not other_route:
+                return _reply(f'Your current batch contains {len(state["records"])} passenger record(s). Attach more files or paste more passenger details to add to it, request a correction, or choose New batch for a separate workbook.')
     # Do not call the model for a short reply to a targeted question unless a
     # deterministic new task is actually requested.
     waiting=state.get('awaiting')
@@ -228,5 +283,5 @@ def advance(state, text='', attachments=(), executor=None):
                     if not errors.empty:
                         parts=[f"Row {int(x.row_index)} {x.field.replace('_',' ')}" for x in errors.head(5).itertuples()]
                         result['message']+='\n\nPlease confirm or correct: '+', '.join(parts)+'.'
-                result['message']+='\n\nTo correct a value, reply `Row 1 Date of Birth: 01/02/1990` or `All rows CR Reference Number: …`. I will regenerate the workbook here.'
+                result['message']+='\n\nTo correct a value, reply `Row 1 Date of Birth: 01/02/1990` or `All rows CR Reference Number: …`. Add more files or paste more details to keep this batch open; type New batch for a separate workbook.'
     return result

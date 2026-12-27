@@ -240,6 +240,9 @@ def _plain_cell(value):
     mail = re.fullmatch(r"\[([^\]]+)\]\(mailto:([^\s)]+)(?:\s+[^)]*)?\)", text, re.I)
     if mail:
         return mail.group(2)
+    # Outlook often converts street names to map links. Keep the displayed
+    # address, not the long URL (which can contain misleading numeric tokens).
+    text = re.sub(r"\[([^\]\n]+)\]\(https?://[^)\n]+\)", r"\1", text, flags=re.I)
     return text
 
 
@@ -788,6 +791,14 @@ def _normalize(rec, defaults, lookup, issues):
     for field in ("city", "district", "state", "country", "nominee", "nominee_relation", "ifsc_code", "nominee_ifsc_code"):
         row[field] = row[field].upper()
     row["nominee_relation"] = RELATIONSHIP_MAP.get(row["nominee_relation"], row["nominee_relation"])
+    emergency = row["emergency_contact_number"]
+    if emergency and not row["emergency_contact_name"]:
+        match = re.fullmatch(r"(.+?)\s*[-–—,:]\s*((?:\+91[ -]?)?[0-9][0-9 ()-]{8,15})", emergency)
+        if match and re.search(r"[A-Za-z]", match.group(1)):
+            digits = re.sub(r"\D", "", match.group(2))
+            if len(digits) in (10, 12) and (len(digits) == 10 or digits.startswith("91")):
+                row["emergency_contact_name"] = match.group(1).strip()
+                row["emergency_contact_number"] = digits[-10:]
     for field in ("mobile_number", "phone_number", "emergency_contact_number"):
         value = row[field].strip()
         if value.startswith("+91"):
@@ -862,6 +873,25 @@ def validate_intake(df):
                                  "Conflicting records for same passport and trip; choose correct row manually" if len(distinct) > 1 else
                                  "Duplicate record for same passenger and trip", row, i))
     return pd.DataFrame(issues, columns=ISSUE_COLUMNS)
+
+
+def combine_reviewed_intake(previous, incoming, previous_issues=None, incoming_issues=None):
+    """Append newly parsed canonical rows while retaining edits and source notices.
+
+    Collapse exact duplicates only when passport and confirmed trip agree;
+    conflicting records remain separate and are revalidated for review.
+    """
+    merged = pd.concat([previous, incoming], ignore_index=True).fillna("")
+    notices = []
+    for report in (previous_issues, incoming_issues):
+        if report is not None and not report.empty and "row_index" in report.columns:
+            notices.extend(report[report["row_index"].isna()].to_dict("records"))
+    rows = _deduplicate(merged.to_dict("records"), notices)
+    records = pd.DataFrame(rows, columns=merged.columns)
+    source_issues = pd.DataFrame(notices, columns=ISSUE_COLUMNS)
+    current = validate_intake(records)
+    issues = pd.concat([source_issues, current], ignore_index=True).drop_duplicates()
+    return records, issues
 
 
 def collect_intake(files=(), pasted_text="", defaults=None, pin_master_path=None):

@@ -41,6 +41,8 @@ def quick_choices(state, history):
                 ('Invoice trigger','split invoices')]
     if waiting=='trigger':
         return [('Tax Invoice','Tax Invoice')]
+    if state.get('completed') and state.get('route')=='intake':
+        return [('Add more passengers','add more passengers'),('Download current batch','download current batch'),('New batch','new batch')]
     return []
 
 
@@ -63,6 +65,8 @@ def render_assistant():
     if 'operations_chat_task' not in st.session_state:st.session_state['operations_chat_task']=new_task()
     if 'operations_chat_history' not in st.session_state:st.session_state['operations_chat_history']=[]
     state=st.session_state['operations_chat_task'];history=st.session_state['operations_chat_history']
+    if state.get('route')=='intake' and state.get('records') is not None:
+        st.info(f'Current passenger batch: {len(state["records"])} records · add files or paste details to continue, or start a new batch.')
     left,right=st.columns([4,1])
     with left:
         status_slot=st.empty()

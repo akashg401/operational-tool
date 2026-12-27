@@ -19,7 +19,7 @@ from pypdf import PdfReader, PdfWriter
 from modules import policy_downloader as downloader
 from modules import policy_report_merger as report_merger
 from modules.universal_intake import (
-    collect_intake, export_dolphin_template, export_global_csv,
+    collect_intake, combine_reviewed_intake, export_dolphin_template, export_global_csv,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,6 +135,11 @@ def _intake(files, pasted_text, options):
     records, issues = collect_intake(files, pasted_text=pasted_text,
                                     defaults=options.get("defaults") or {},
                                     pin_master_path=PIN_MASTER)
+    return _export_with_batches(records, issues, options)
+
+
+def _export_with_batches(records, issues, options):
+    portal = options.get("portal", "Dolphin portal")
     result = export_intake_result(records, issues, portal)
     if options.get("batch_size") and result["outputs"] and records is not None and not records.empty:
         try:
@@ -156,6 +161,29 @@ def _intake(files, pasted_text, options):
             result["message"] += " Batch size was invalid; the complete file is still available."
         except Exception as exc:
             result["message"] += f" Batch export failed ({type(exc).__name__}); the complete file is still available."
+    return result
+
+
+def append_intake_result(previous, previous_issues, files, pasted_text, options):
+    """Parse only the new inputs and re-export the entire active intake batch."""
+    incoming, incoming_issues = collect_intake(files, pasted_text=pasted_text,
+                                               defaults=options.get("defaults") or {},
+                                               pin_master_path=PIN_MASTER)
+    if incoming.empty:
+        result = _export_with_batches(previous, previous_issues, options)
+        result["message"] = (f"No new passenger records were identified. Your existing {len(previous)} "
+                             "record(s) are still available; try clearer files or paste the new details.")
+        result["outputs"].extend(_issue_output(incoming_issues, "new_input_issues.csv"))
+        result["append_failed"] = True
+        return result
+    records, issues = combine_reviewed_intake(previous, incoming, previous_issues, incoming_issues)
+    result = _export_with_batches(records, issues, options)
+    net = len(records)-len(previous)
+    result["message"] = (f"Updated current batch: {len(previous)} existing + {net} net new = "
+                         f"{len(records)} passenger record(s). " + result["message"])
+    if net < len(incoming):
+        result["message"] += " Exact duplicate records were consolidated."
+    result["message"] += "\n\nKeep adding files or details here, or choose New batch for a separate workbook."
     return result
 
 
