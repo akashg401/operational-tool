@@ -10,7 +10,7 @@ from pathlib import Path
 from modules.assistant_engine import classify, ROUTES
 
 ROUTE_NAMES={r.key:r.title for r in ROUTES}
-SUPPORTED={'intake':{'.xlsx','.xls','.docx','.pdf','.csv','.tsv','.txt'},'report_merger':{'.xlsx'},'policy':{'.xlsx'},'split':{'.pdf'},'merge':{'.pdf'}}
+SUPPORTED={'intake':{'.xlsx','.xls','.docx','.pdf','.csv','.tsv','.txt','.md'},'report_merger':{'.xlsx'},'policy':{'.xlsx'},'split':{'.pdf'},'merge':{'.pdf'}}
 MAX_UPLOAD_BYTES=200*1024*1024
 MAX_FILES=50
 MAX_TEXT=150_000

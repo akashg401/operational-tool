@@ -39,6 +39,15 @@ st.markdown(
       }
       [data-testid="stSidebar"] {
           border-right: 1px solid #D9D9D9;
+          background: #F7F7F7;
+      }
+      [data-testid="stSidebarContent"] { background: #F7F7F7; }
+      @media (min-width: 768px) {
+          [data-testid="stSidebar"][data-collapsed="false"] {
+              width: 16.875rem !important;
+              min-width: 16.875rem !important;
+              max-width: 16.875rem !important;
+          }
       }
       [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
           gap: .38rem;
@@ -143,7 +152,7 @@ with switch_col:
     st.caption("Classic view · same tools" if CLASSIC_MODE else "V2 workspace · switch anytime")
 
 if "page" not in st.session_state:
-    st.session_state["page"] = "home"
+    st.session_state["page"] = "home" if CLASSIC_MODE else "assistant"
 
 if "invoice_result" not in st.session_state:
     st.session_state["invoice_result"] = None
@@ -187,7 +196,7 @@ def navigate(page):
 NAV_GROUPS = (
     ("Workspace", (
         ("home", "Overview"),
-        ("assistant", "Operations Assistant"),
+        ("assistant", "AG · AI Assistant"),
         ("intake", "Universal Passenger Intake"),
     )),
     ("Policy operations", (
@@ -223,7 +232,7 @@ if not CLASSIC_MODE:
                 )
         st.divider()
         st.caption("Use the tool that matches your input and review the generated files before exporting.")
-        st.caption("Made by AG")
+        st.caption("Made by AG with ❤️")
 
     if st.session_state["page"] != "home":
         st.caption(f"Operations Toolkit  /  {NAV_LABELS[st.session_state['page']]}")
@@ -1131,7 +1140,7 @@ elif st.session_state["page"] == "home":
     assistant_col, intake_col = st.columns(2, gap="medium")
     with assistant_col:
         tool_card(
-            "assistant", "Operations Assistant",
+            "assistant", "AG · AI Assistant",
             "Attach files or paste data, ask for a task and download results directly in chat.",
             "Files, pasted data, command", "Processed files in chat",
         )
@@ -1179,7 +1188,7 @@ elif st.session_state["page"] == "home":
         )
 
     st.divider()
-    st.caption("Operations Toolkit · Made by AG")
+    st.caption("Made by AG with ❤️")
 
 # The new modules are loaded only when their respective pages are opened.
 if st.session_state["page"] == "intake":

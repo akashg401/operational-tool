@@ -36,6 +36,7 @@ DEFAULT_VALUES = {
     "nominee_relation": "LEGAL HEIR",
     "mobile_number": "9999999999",
     "email": "na@na.com",
+    "past_illness": "NO",
 }
 
 GENDER_KEYWORDS = {

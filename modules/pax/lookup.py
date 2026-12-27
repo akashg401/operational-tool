@@ -12,6 +12,22 @@ import re
 from openpyxl import load_workbook
 
 
+# Public postal reference additions, used only when workbook has no matching PIN.
+# Sources: India Post Haryana/Telangana postal lists; Karnataka GST jurisdiction
+# and CBSE school directory; Telangana government transport/RERA district records.
+# https://www.indiapost.gov.in/sites/PostalCircles/Haryana/Lists/PostOffices/HR_Pincode_12Nov2020.pdf
+# https://www.indiapost.gov.in/sites/PostalCircles/Telangana/Lists/PostOffices/TL_Pincode_12Nov2020.pdf
+# https://transport.telangana.gov.in/html/rangareddy.html
+# https://gst.karnataka.gov.in/JDNMAPPING/DGSTO-04.pdf
+# https://saras.cbse.gov.in/saras/AffiliatedList/AfflicationDetails/830683
+SUPPLEMENTAL_PINS = {
+    "134116": {"city": "PANCHKULA", "district": "PANCHKULA", "state": "HARYANA", "country": "INDIA"},
+    "500084": {"city": "HYDERABAD", "district": "RANGA REDDY", "state": "TELANGANA", "country": "INDIA"},
+    "500089": {"city": "HYDERABAD", "district": "RANGA REDDY", "state": "TELANGANA", "country": "INDIA"},
+    "560102": {"city": "BENGALURU", "district": "BENGALURU URBAN", "state": "KARNATAKA", "country": "INDIA"},
+}
+
+
 def _normalize_pin(value):
     digits=re.sub(r'\D','',str(value or '').strip())
     return digits[:6] if len(digits)>=6 else ''
@@ -76,7 +92,7 @@ class PinLookup:
     def get_location(self,pincode):
         pincode=_normalize_pin(pincode)
         if not pincode:return {}
-        return dict(self.pin_map.get(pincode,{'city':'','district':'','state':'','country':''}))
+        return dict(self.pin_map.get(pincode,SUPPLEMENTAL_PINS.get(pincode,{'city':'','district':'','state':'','country':''})))
 
 
 if __name__=='__main__':

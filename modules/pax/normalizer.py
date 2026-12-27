@@ -271,7 +271,12 @@ def normalize_dataframe(df):
     
 
     df = df.copy()
-    
+    if "past_illness" not in df.columns:
+        df["past_illness"] = DEFAULT_VALUES["past_illness"]
+    else:
+        missing = df["past_illness"].fillna("").astype(str).str.strip().eq("")
+        df.loc[missing, "past_illness"] = DEFAULT_VALUES["past_illness"]
+
     # -----------------------------
     # Full Name + Gender Extraction
     # -----------------------------

@@ -1,5 +1,6 @@
 """Smoke-test the per-session Classic/V2 switch and shared workflows."""
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 APP = str(Path(__file__).resolve().parents[1] / 'app.py')
 from streamlit.testing.v1 import AppTest
@@ -12,6 +13,20 @@ class InterfaceModesTests(unittest.TestCase):
 
     def check(self):
         self.assertFalse(self.at.exception, [e.message for e in self.at.exception])
+
+    def test_default_ag_and_clickable_chat_choices(self):
+        at=self.at
+        self.assertEqual(at.session_state['page'],'assistant')
+        self.assertIn('AG · AI Assistant',[h.value for h in at.header])
+        with patch('modules.assistant_dialog._model_route',side_effect=lambda command,deterministic: deterministic):
+            at.button(key='ag_choice_0_0').click().run();self.check()
+            self.assertEqual(at.session_state['operations_chat_task']['awaiting'],'portal')
+            at.button(key='ag_choice_2_0').click().run();self.check()
+            self.assertEqual(at.session_state['operations_chat_task']['options']['portal'],'Dolphin portal')
+            self.assertEqual(at.session_state['operations_chat_task']['awaiting'],'files')
+            self.assertEqual(at.session_state['page'],'assistant')
+        at.button(key='navigation_home').click().run();self.check()
+        self.assertEqual(at.session_state['page'],'home')
 
     def test_toggle_classic_and_keep_shared_route(self):
         at = self.at

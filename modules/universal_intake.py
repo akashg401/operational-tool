@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -74,7 +75,7 @@ def _string(value):
 
 def _header(value):
     text = _string(value).lower()
-    text = re.sub(r"\(dd\s*/\s*mm\s*/\s*yyyy\)|\(without code\)", "", text)
+    text = re.sub(r"\(dd\s*[./-]\s*mm\s*[./-]\s*yyyy\)|\(without code\)", "", text)
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return " ".join(text.split())
 
@@ -106,6 +107,17 @@ ALIASES.update({
     "middle name": "middle_name", "cr ref": "cr_reference", "cr reference number": "cr_reference",
     "emergency contact": "emergency_contact_name", "pre existing illness": "past_illness",
     "pre existing disease": "pre_existing_disease",
+    "departure date from india": "start_date",
+    "insurance starting from travel start date": "start_date",
+    "insurance last date travel end date": "end_date",
+    "countries to be visited": "destination",
+    "country to be visited": "destination",
+    "name of nominee": "nominee",
+    "relationship with the subscriber nominee": "nominee_relation",
+    "relationship with subscriber nominee": "nominee_relation",
+    "mobile no res no": "mobile_number",
+    "emergency contact info": "emergency_contact_number",
+    "nationality": "nationality",
 })
 
 
@@ -221,6 +233,52 @@ def _parse_matrix(matrix, source, sheet, issues):
     return _label_pairs(rows, source, sheet, issues)
 
 
+def _plain_cell(value):
+    text = _string(value).replace("\xa0", " ")
+    text = re.sub(r"^\*\*(.*?)\*\*$", r"\1", text).strip()
+    # Outlook/Markdown copies email as a link rather than a plain address.
+    mail = re.fullmatch(r"\[([^\]]+)\]\(mailto:([^\s)]+)(?:\s+[^)]*)?\)", text, re.I)
+    if mail:
+        return mail.group(2)
+    return text
+
+
+def _vertical_text_tables(lines, delimiter, source, sheet, issues):
+    """Read numbered label/value tables, including repeated email form sections."""
+    groups = []
+    current = []
+    for line in lines:
+        if delimiter not in line:
+            continue
+        if delimiter == "|":
+            if re.fullmatch(r"[\s|:-]+", line):
+                continue
+            cells = [_plain_cell(v) for v in line.strip("|").split("|")]
+        else:
+            cells = [_plain_cell(v) for v in next(csv.reader([line], delimiter=delimiter))]
+        filled = [cell for cell in cells if cell]
+        if not filled:
+            continue
+        labels = [_header(cell) for cell in filled]
+        if any(label in ("information required", "details required", "field", "particulars") for label in labels) and any(label in ("comments", "passenger information", "details", "value", "information") for label in labels):
+            if current:
+                groups.append(current)
+            current = []
+            continue
+        if len(filled) >= 3 and re.fullmatch(r"\d+[.)]?", filled[0]):
+            filled = filled[1:]
+        if len(filled) >= 2 and map_intake_header(filled[0]):
+            current.append(filled)
+    if current:
+        groups.append(current)
+    result = []
+    for group in groups:
+        fields = {map_intake_header(row[0]) for row in group}
+        if len(fields) >= 2 and fields & IDENTITY:
+            result.extend(_label_pairs(group, source, sheet, issues))
+    return result
+
+
 def _parse_text(text, source, sheet, issues):
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     if not lines:
@@ -230,11 +288,15 @@ def _parse_text(text, source, sheet, issues):
         if not any(delimiter in line for line in lines):
             continue
         if delimiter == "|":
-            matrix = [line.strip("|").split("|") for line in lines if "|" in line and not re.fullmatch(r"[\s|:-]+", line)]
+            matrix = [[_plain_cell(v) for v in line.strip("|").split("|")] for line in lines if "|" in line and not re.fullmatch(r"[\s|:-]+", line)]
         else:
             matrix = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter))
         if any(_is_header(row) for row in matrix):
             return _parse_matrix(matrix, source, sheet, issues)
+        if delimiter in ("|", "\t"):
+            vertical = _vertical_text_tables(lines, delimiter, source, sheet, issues)
+            if vertical:
+                return vertical
     # Explicit "label: value", alternating label/value, numbered field/value lines.
     matrix = []
     pending = None
@@ -348,7 +410,7 @@ def _ocr_page(page, timeout):
     result = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
         input=png.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=max(1, timeout), check=True,
+        timeout=max(1, timeout), check=True, env={**os.environ, "OMP_THREAD_LIMIT": "2"},
     )
     tsv = result.stdout.decode("utf-8", errors="replace")
     reader = csv.DictReader(io.StringIO(tsv), delimiter="\t")
@@ -385,12 +447,65 @@ def _ocr_page(page, timeout):
     return "\n".join(text_lines), confidence, low_fraction
 
 
+def _pdf_form_pages(data, filename, issues):
+    """Read stored AcroForm widget values; pdfplumber only sees printed labels."""
+    from pypdf import PdfReader
+    results = {}
+    reader = PdfReader(io.BytesIO(data), strict=False)
+    if reader.is_encrypted:
+        return results
+    for page_no, page in enumerate(reader.pages[:PDF_MAX_PAGES], 1):
+        pairs = []
+        for ref in page.get("/Annots", []) or []:
+            widget = ref.get_object()
+            if widget.get("/Subtype") != "/Widget":
+                continue
+            name, value = widget.get("/T"), widget.get("/V")
+            parent = widget.get("/Parent")
+            for _ in range(8):
+                if parent is None or (name is not None and value is not None):
+                    break
+                obj = parent.get_object()
+                if name is None: name = obj.get("/T")
+                if value is None: value = obj.get("/V")
+                parent = obj.get("/Parent")
+            if name is None or value is None:
+                continue
+            field = map_intake_header(str(name))
+            if not field:
+                field = map_intake_header(str(name).rsplit(".", 1)[-1])
+            if field and _string(value) and str(value) not in ("/Off", "/Yes"):
+                # Feed exact field labels through the same canonical parser.
+                pairs.append([field, value])
+        # Core identity must be present; blank or unrelated forms stay in normal
+        # text/OCR fallback. Distinct repeated identities split within a page.
+        fields = {row[0] for row in pairs}
+        if not (fields & IDENTITY) or len(fields) < 2:
+            continue
+        page_records = []
+        rec = _record(filename, f"Page {page_no} · Form fields", 1)
+        for field, value in pairs:
+            if field in ("full_name", "passport_number") and rec.get(field) and rec[field] != _string(value) and rec.get("passport_number") and rec.get("full_name"):
+                page_records.append(rec)
+                rec = _record(filename, f"Page {page_no} · Form fields", len(page_records) + 1)
+            _put(rec, field, value, issues)
+        if any(rec.get(key) for key in IDENTITY):
+            page_records.append(rec)
+        if page_records:
+            results[page_no] = page_records
+    return results
+
+
 def _parse_pdf(filename, data, issues):
     """Collect page-level candidates from text tables, forms and scanned pages."""
     import pdfplumber
     records = []
     ocr_count = 0
     deadline = time.monotonic() + PDF_MAX_SECONDS
+    try:
+        widget_records = _pdf_form_pages(data, filename, issues)
+    except Exception:
+        widget_records = {}
     try:
         with pdfplumber.open(io.BytesIO(data)) as document:
             count = len(document.pages)
@@ -401,6 +516,9 @@ def _parse_pdf(filename, data, issues):
                 if time.monotonic() >= deadline:
                     _pdf_issue(issues, filename, page_num, "warning", "PDF time limit reached; this and later pages were not processed")
                     break
+                if page_num in widget_records:
+                    records.extend(widget_records[page_num])
+                    continue
                 page_results = []
                 parsed_boxes = []
                 try:
@@ -529,7 +647,7 @@ def _parse_file(filename, data, issues):
             records.extend(_parse_text(text, filename, "Paragraphs", issues))
         except Exception as exc:
             issues.append(_issue("error", "input", f"Cannot read document: {type(exc).__name__}", _record(filename, "", "")))
-    elif suffix in (".csv", ".tsv", ".txt"):
+    elif suffix in (".csv", ".tsv", ".txt", ".md"):
         try:
             records.extend(_parse_text(data.decode("utf-8-sig"), filename, "Text", issues))
         except UnicodeError:
@@ -633,6 +751,9 @@ def _normalize(rec, defaults, lookup, issues):
         if not row[field] and defaults.get(field):
             row[field] = _string(defaults[field])
             issues.append(_issue("info", field, "Filled from explicit common default", row))
+    nationality = _string(rec.get("nationality"))
+    if nationality and nationality.upper() not in ("INDIA", "INDIAN"):
+        issues.append(_issue("warning", "nationality", "Non-Indian or unspecified nationality supplied; verify eligibility and residence separately", row))
     destination = _string(rec.get("destination"))
     if destination:
         dest_text = "Destination: " + destination
@@ -640,8 +761,10 @@ def _normalize(rec, defaults, lookup, issues):
             row["remarks"] = "; ".join(x for x in (row["remarks"], dest_text) if x)
     combined = _string(rec.get("nominee_combined"))
     if combined:
-        if "/" in combined:
-            nominee, rel = combined.rsplit("/", 1)
+        relation = r"(?:SPOUSE|WIFE|HUSBAND|MOTHER|FATHER|SON|DAUGHTER|SISTER|BROTHER|PARENT|GUARDIAN|SELF|LEGAL HEIR)"
+        match = re.fullmatch(r"(.+?)\s*(?:[,/;:-]\s*(" + relation + r")|\(\s*(" + relation + r")\s*\))\s*", combined, re.I)
+        if match:
+            nominee, rel = match.group(1), match.group(2) or match.group(3)
             if not row["nominee"]:
                 row["nominee"] = nominee.strip()
             if not row["nominee_relation"]:
@@ -673,11 +796,14 @@ def _normalize(rec, defaults, lookup, issues):
             row[field] = re.sub(r"\D", "", value)
     if not row["mobile_number"] and row["phone_number"]:
         row["mobile_number"] = row["phone_number"]
-    row["email"] = row["email"].lower()
+    row["email"] = _plain_cell(row["email"]).lower()
     for field in ("mobile_number", "email", "nominee", "nominee_relation"):
         if not row[field]:
             row[field] = DEFAULT_VALUES[field]
             issues.append(_issue("warning", field, "Portal fallback value inserted; confirm before issuance", row))
+    if not row["past_illness"]:
+        row["past_illness"] = DEFAULT_VALUES["past_illness"]
+        issues.append(_issue("info", "past_illness", "Default NO inserted for missing Past Illness; confirm before issuance", row))
     return row
 
 
@@ -851,6 +977,8 @@ def export_dolphin_template(df, template):
             cell = sheet.cell(row_index, col)
             cell._style = styles[col - 1]
             value = _string(row.get(field, ""))
+            if field == "past_illness" and not value:
+                value = DEFAULT_VALUES["past_illness"]
             if field in ("city", "district") and value == ".":
                 value = ""
             if not value:

@@ -23,7 +23,7 @@ def render_intake(prefix='intake', portal_default='Dolphin portal', embedded=Fal
         st.header('Universal Passenger Intake')
         st.caption('Combine files and pasted passenger details; review exceptions before exporting.')
     st.markdown('#### 1 · Upload passenger details')
-    files=st.file_uploader('Excel, Word or PDF documents',type=['xlsx','xls','docx','pdf'],accept_multiple_files=True,key=f'{prefix}_files',help='Upload multiple files together. Reads supported worksheets, Word forms, PDF tables and labeled text. Scanned PDFs need OCR and may require extra review.')
+    files=st.file_uploader('Excel, Word, PDF, CSV or text files',type=['xlsx','xls','docx','pdf','csv','tsv','txt','md'],accept_multiple_files=True,key=f'{prefix}_files',help='Upload multiple files together. Reads supported worksheets, Word forms, PDF tables, fillable PDF form fields and labeled text. Scanned PDFs need OCR and may require extra review.')
     st.caption('Combine PDF, XLS/XLSX and DOCX files in the same batch. For PDFs, split files larger than 60 pages or 8 scanned pages. Always check PDF/OCR results against the original document.')
     pasted=st.text_area('Or paste an email, table or passenger form',height=145,key=f'{prefix}_pasted',placeholder='Paste passenger data here. Use a header row or clearly labeled fields.')
     st.markdown('#### 2 · Configure output')

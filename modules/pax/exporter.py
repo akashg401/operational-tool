@@ -1,5 +1,5 @@
 import pandas as pd
-from modules.pax.config import OLD_PORTAL_COLUMNS, NEW_PORTAL_COLUMNS
+from modules.pax.config import OLD_PORTAL_COLUMNS, NEW_PORTAL_COLUMNS, DEFAULT_VALUES
 
 
 # ---------------------------------------------------
@@ -13,6 +13,8 @@ def export_old_portal(df):
         if col not in df.columns:
             df[col] = ""
 
+    missing = df["past_illness"].fillna("").astype(str).str.strip().eq("")
+    df.loc[missing, "past_illness"] = DEFAULT_VALUES["past_illness"]
     export_df = df[OLD_PORTAL_COLUMNS]
 
     export_df = export_df.rename(columns={
@@ -71,6 +73,8 @@ def export_new_portal(df):
         if col not in df.columns:
             df[col] = ""
 
+    missing = df["past_illness"].fillna("").astype(str).str.strip().eq("")
+    df.loc[missing, "past_illness"] = DEFAULT_VALUES["past_illness"]
     export_df = df[NEW_PORTAL_COLUMNS]
 
     export_df = export_df.rename(columns={
