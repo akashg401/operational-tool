@@ -107,6 +107,41 @@ st.markdown(
 # -------------------------
 # Navigation + session
 # -------------------------
+# A per-browser-session layout preference; never changes another user's app.
+# Explicit query URLs also let new users bookmark the familiar interface.
+if "interface_mode" not in st.session_state:
+    st.session_state["interface_mode"] = "classic" if st.query_params.get("view") == "classic" else "v2"
+CLASSIC_MODE = st.session_state["interface_mode"] == "classic"
+CLASSIC_ROUTES = {"home", "csv", "policy", "report_merger", "split", "merge"}
+
+
+def switch_interface():
+    classic = st.session_state.get("interface_mode") == "classic"
+    st.session_state["interface_mode"] = "v2" if classic else "classic"
+    st.query_params["view"] = st.session_state["interface_mode"]
+    # Preserve the screen on the five shared tools. A v2-only screen has no
+    # classic equivalent, so go home rather than showing an inaccessible page.
+    if not classic and st.session_state.get("page") not in CLASSIC_ROUTES:
+        st.session_state["page"] = "home"
+
+if CLASSIC_MODE:
+    st.markdown("""<style>
+      .stApp {background: #F7F7F7; color: #262730;}
+      .block-container {max-width: 760px; padding-top: 2.5rem; padding-bottom: .5rem;}
+      [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"], [data-testid="collapsedControl"] {display: none;}
+      .stButton button[kind="secondary"] {background: #fff; color: #31333F; border: 1px solid #D6D6D6;}
+      h1,h2,h3 {color: #262730;}
+      div[data-testid="stVerticalBlock"] {gap: .6rem;}
+    </style>""", unsafe_allow_html=True)
+
+# Keep this control in the main content, so it is available even when the
+# sidebar is collapsed or hidden and on both desktop and mobile.
+_, switch_col = st.columns([3, 2])
+with switch_col:
+    st.button("Switch to V2" if CLASSIC_MODE else "Switch to Classic", key="switch_interface_mode", on_click=switch_interface, use_container_width=True,
+              help="Change only your layout. Finish or download work in a v2-only tool before switching to Classic.")
+    st.caption("Classic view · same tools" if CLASSIC_MODE else "V2 workspace · switch anytime")
+
 if "page" not in st.session_state:
     st.session_state["page"] = "home"
 
@@ -167,30 +202,34 @@ NAV_GROUPS = (
 )
 NAV_LABELS = {route: label for _, routes in NAV_GROUPS for route, label in routes}
 
-if st.session_state["page"] not in NAV_LABELS:
+if st.session_state["page"] not in NAV_LABELS or (CLASSIC_MODE and st.session_state["page"] not in CLASSIC_ROUTES):
     st.session_state["page"] = "home"
 
-with st.sidebar:
-    st.markdown("### 🧰 Operations Toolkit")
-    st.caption("WORKSPACE")
-    for group, routes in NAV_GROUPS:
-        if group.strip().lower() != "workspace":
-            st.caption(group.upper())
-        for route, label in routes:
-            st.button(
-                label,
-                key=f"navigation_{route}",
-                type="primary" if st.session_state["page"] == route else "secondary",
-                use_container_width=True,
-                on_click=navigate,
-                args=(route,),
-            )
-    st.divider()
-    st.caption("Use the tool that matches your input and review the generated files before exporting.")
-    st.caption("Made by AG")
+if not CLASSIC_MODE:
+    with st.sidebar:
+        st.markdown("### 🧰 Operations Toolkit")
+        st.caption("WORKSPACE")
+        for group, routes in NAV_GROUPS:
+            if group.strip().lower() != "workspace":
+                st.caption(group.upper())
+            for route, label in routes:
+                st.button(
+                    label,
+                    key=f"navigation_{route}",
+                    type="primary" if st.session_state["page"] == route else "secondary",
+                    use_container_width=True,
+                    on_click=navigate,
+                    args=(route,),
+                )
+        st.divider()
+        st.caption("Use the tool that matches your input and review the generated files before exporting.")
+        st.caption("Made by AG")
 
-if st.session_state["page"] != "home":
-    st.caption(f"Operations Toolkit  /  {NAV_LABELS[st.session_state['page']]}")
+    if st.session_state["page"] != "home":
+        st.caption(f"Operations Toolkit  /  {NAV_LABELS[st.session_state['page']]}")
+
+else:
+    st.markdown("# 🚀 Operations Toolkit")
 
 # -------------------------
 # Helper functions (generic)
@@ -746,11 +785,13 @@ def extract_invoice_metadata(pdf, start_idx: int, end_idx: int) -> Tuple[str, in
 # -------------------------
 
 def run_csv_formatter():
-    st.header("Portal Data Formatter")
-    st.caption("Upload an Excel workbook, configure shared values, review the result, and export.")
+    st.header("📄 Format Portal File" if CLASSIC_MODE else "Portal Data Formatter")
+    if not CLASSIC_MODE:
+        st.caption("Upload an Excel workbook, configure shared values, review the result, and export.")
     st.button("⬅️ Back to Home", on_click=go_home)
 
-    st.subheader("1 · Select your input and portal")
+    if not CLASSIC_MODE:
+        st.subheader("1 · Select your input and portal")
     uploaded_file = st.file_uploader(
         "Upload Excel File",
         type=["xlsx", "xls"]
@@ -781,7 +822,7 @@ def run_csv_formatter():
         ["Dolphin portal", "Global portal"]
     )
 
-    st.subheader("2 · Output options")
+    st.subheader("Batch Splitter" if CLASSIC_MODE else "2 · Output options")
 
     split_batches = st.checkbox(
     "Split Into Batches",
@@ -798,7 +839,7 @@ def run_csv_formatter():
             step=1
         )
 
-    st.subheader("3 · Common passenger details (optional)")
+    st.subheader("Global Defaults (Optional)" if CLASSIC_MODE else "3 · Common passenger details (optional)")
     st.caption("These shared details are applied by the formatter when the corresponding passenger values are missing.")
 
     global_start_date = st.date_input("Common start date",value=None,format="DD/MM/YYYY")
@@ -963,7 +1004,7 @@ def run_csv_formatter():
 
                 st.write(batch["name"])
 
-        st.subheader("4 · Review and export")
+        st.subheader("Preview" if CLASSIC_MODE else "4 · Review and export")
         st.caption("Preview of the first five records. Check the separate error report before uploading the portal file.")
         st.dataframe(final_export.head(), use_container_width=True)
 
@@ -1048,7 +1089,32 @@ def tool_card(route, title, description, input_type, output_type):
         )
 
 
-if st.session_state["page"] == "home":
+if st.session_state["page"] == "home" and CLASSIC_MODE:
+    st.caption("Automation tools for policy operations, downloads and reporting.")
+    st.markdown("### ⚙️ Operations Tools")
+    columns = st.columns(3)
+    classic_operations = (
+        ("csv", "📊 Format CSV", "Format Excel data into portal-ready files."),
+        ("policy", "⬇️ Download PDFs", "Download issued policy PDFs."),
+        ("report_merger", "🔀 Merge Policy Reports", "Merge multiple policy reports into one file."),
+    )
+    for column, (route, label, caption) in zip(columns, classic_operations):
+        with column:
+            st.button(label, key=f"classic_home_{route}", use_container_width=True, on_click=navigate, args=(route,))
+            st.caption(caption)
+    st.markdown("### 📄 Document Tools")
+    columns = st.columns(2)
+    for column, (route, label, caption) in zip(columns, (
+        ("split", "🪓 Split PDF", "Split combined PDFs into individual policy PDFs."),
+        ("merge", "📎 Merge PDF", "Merge multiple PDFs into a single file."),
+    )):
+        with column:
+            st.button(label, key=f"classic_home_{route}", use_container_width=True, on_click=navigate, args=(route,))
+            st.caption(caption)
+    st.markdown("<hr>", unsafe_allow_html=True)
+    st.markdown("<div class='footer'>Made by AG with ❤️</div>", unsafe_allow_html=True)
+
+elif st.session_state["page"] == "home":
     st.markdown(
         """
         <section class="tool-hero">
@@ -1130,7 +1196,8 @@ if st.session_state["page"] == "assistant":
 # -------------------------
 if st.session_state["page"] == "split":
     st.header("Split PDF")
-    st.caption("Upload a combined policy or invoice PDF, choose a splitting method and export the result.")
+    if not CLASSIC_MODE:
+        st.caption("Upload a combined policy or invoice PDF, choose a splitting method and export the result.")
     st.button("⬅️ Back to Home", on_click=go_home)
 
     split_feature = st.radio(

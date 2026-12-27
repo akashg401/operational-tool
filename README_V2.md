@@ -15,7 +15,11 @@ python -m unittest discover -s tests -v
 python -m streamlit run app.py
 ```
 
-Test locally with *synthetic* data. Once satisfied, inspect the diff and publish using your normal Git/Streamlit process. The review branch is not deployed. The development copy passed synthetic 150- and 700-row intake and export checks. A second `updated-files.zip` is included for manual overlay if Git patch application is not suitable; copy only its changed files, keep the directory structure and inspect changes before committing.
+Test locally with *synthetic* data. Once satisfied, inspect the diff and publish using your normal Git/Streamlit process. Use the main branch for production and a review branch for proposed changes. The development copy passed synthetic 150- and 700-row intake and export checks. A second `updated-files.zip` is included for manual overlay if Git patch application is not suitable; copy only its changed files, keep the directory structure and inspect changes before committing.
+
+## Classic / V2 interface switch
+
+Use **Switch to Classic** at the top of any page for the familiar five-tool layout. Select **Switch to V2** to return to the full dashboard. This is a personal browser-session preference, not a server rollback. The five shared tools keep the corrected formatting, validation, and export behavior in both layouts; finish or download work in a V2-only tool before switching. A bookmark ending in `?view=classic` opens the classic home for training.
 
 ## Features
 
