@@ -529,15 +529,27 @@ def _passport_records(text, filename, location, issues, mrz_text="", image_hint=
 
 
 def _ocr_passport(image, timeout):
-    """Use normal text plus an optional MRZ pass, bounded by one deadline."""
+    """Use normal text plus an optional localized passport photograph pass."""
     deadline=time.monotonic()+timeout
-    text,confidence,low_fraction=_ocr_image(image,max(1,timeout))
-    recognized, rows, notices=parse_passport_text(text,image_hint=True)
+    # Tall full-open passport photos are the troublesome case; attempt the
+    # checksum-validated localized pass first, leaving other layouts unchanged.
+    if image.height>=image.width*1.2:
+        from modules.passport_photo import recover_open_photo
+        recovered=recover_open_photo(image,min(deadline,time.monotonic()+27))
+        if recovered:
+            # Even incomplete core is safer than noisy whole-page OCR. Review
+            # warnings below require users to confirm all OCR-derived fields.
+            return recovered,"",75,.20
+    remaining=deadline-time.monotonic()
+    if remaining<=0:
+        return "","",0,1
+    text,confidence,low_fraction=_ocr_image(image,max(1,remaining))
+    recognized,rows,notices=parse_passport_text(text,image_hint=True)
     mrz_text=""
     if time.monotonic()<deadline and (recognized or not rows):
         try:
             mrz_text,_,_=_ocr_image(image,max(1,deadline-time.monotonic()),mrz=True)
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+        except (subprocess.TimeoutExpired,subprocess.CalledProcessError,OSError):
             pass
     return text,mrz_text,confidence,low_fraction
 
@@ -557,7 +569,7 @@ def _parse_image(filename, data, issues):
             if count>PDF_MAX_OCR_PAGES:
                 issues.append(_issue("warning","input","Image contains too many frames; split it into smaller files",_record(filename,"Image","")))
             for n in range(min(count,PDF_MAX_OCR_PAGES)):
-                remaining=min(PDF_OCR_SECONDS*2,deadline-time.monotonic())
+                remaining=min(PDF_OCR_SECONDS*3,deadline-time.monotonic())
                 if remaining<=0:
                     issues.append(_issue("warning","input","Image OCR time limit reached",_record(filename,"Image","")))
                     break
@@ -919,6 +931,10 @@ def _normalize(rec, defaults, lookup, issues):
     if not row["mobile_number"] and row["phone_number"]:
         row["mobile_number"] = row["phone_number"]
     row["email"] = _plain_cell(row["email"]).lower()
+    for field in ("mobile_number", "email"):
+        if (not row[field] or row[field] == DEFAULT_VALUES[field]) and defaults.get(field):
+            row[field] = _string(defaults[field])
+            issues.append(_issue("info", field, "Filled from explicit common default", row))
     for field in ("mobile_number", "email", "nominee", "nominee_relation"):
         if not row[field]:
             row[field] = DEFAULT_VALUES[field]

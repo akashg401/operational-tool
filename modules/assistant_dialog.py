@@ -25,6 +25,56 @@ def _reply(message, **extra):
     return {'message':message,'outputs':[], 'preview':None, **extra}
 
 
+# Explicit common labels can be supplied on separate lines or together.
+# Do not pass these commands (which can contain personal contact details) to
+# the passenger parser / local language model as if they were a passenger row.
+_SHARED_FIELD = (r"(?:travel\s+start\s+date|travel\s+end\s+date|start\s+date|end\s+date|"
+                 r"address|cr(?:\s+reference(?:\s+number)?)?|"
+                 r"email\s+and\s+(?:phone|mobile)(?:\s+number)?|"
+                 r"(?:phone|mobile)(?:\s+number)?\s+and\s+email|"
+                 r"email(?:\s+address)?|(?:phone|mobile)(?:\s+number)?)")
+_SHARED_LABEL = re.compile(r"(?<!\S)(?:(?:common\s+|all\s+(?:passengers|rows)\s+)("
+                           + _SHARED_FIELD + r")|(" + _SHARED_FIELD +
+                           r")\s+for\s+all(?:\s+(?:passengers|rows))?)\s*[:=]\s*", re.I)
+_EMAIL_TOKEN = re.compile(r"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}",re.I)
+_PHONE_TOKEN = re.compile(r"(?<!\d)(?:\+91[ -]?)?[6-9]\d(?:[ -]?\d){8}(?!\d)")
+def _plain_mail_links(value):
+    return re.sub(r"\[([^\]]+)\]\(mailto:[^)]+\)",r"\1",value,flags=re.I)
+
+
+def _shared_fields(text):
+    defaults = {}
+    remaining = []
+    for line in text.splitlines():
+        markers = list(_SHARED_LABEL.finditer(line))
+        if not markers:
+            if not re.match(r"^\s*📎\s+",line):
+                remaining.append(line)
+            continue
+        if line[:markers[0].start()].strip():
+            remaining.append(line[:markers[0].start()].rstrip())
+        for i,m in enumerate(markers):
+            field = " ".join((m.group(1) or m.group(2)).lower().split())
+            value = _plain_mail_links(line[m.end():markers[i+1].start() if i+1<len(markers) else len(line)].strip())
+            if not value:
+                continue
+            if "email" in field:
+                matches = set(x.lower() for x in _EMAIL_TOKEN.findall(value))
+                if len(matches)==1:
+                    defaults["email"] = matches.pop()
+            if "phone" in field or "mobile" in field:
+                value_without_email = _EMAIL_TOKEN.sub("",value)
+                matches = {re.sub(r"\D","",v)[-10:] for v in _PHONE_TOKEN.findall(value_without_email)}
+                if len(matches)==1:
+                    defaults["mobile_number"] = matches.pop()
+            if "email" in field or "phone" in field or "mobile" in field:
+                continue
+            key = ("start_date" if "start" in field else "end_date" if "end" in field else
+                   "address_line_1" if field=="address" else "cr_reference")
+            defaults[key] = value
+    return defaults, "\n".join(remaining).strip()
+
+
 def _data_like(text):
     # A single short command is not treated as passenger data. Preserve all
     # multiline values, including tabular and Markdown email forms.
@@ -33,18 +83,13 @@ def _data_like(text):
 
 
 def _parse_options(text, options, awaiting=None, instruction=None):
-    command=text if instruction is None else instruction
+    command=_shared_fields(text)[1] if instruction is None else instruction
     low=' '.join(command.casefold().split())
     if re.search(r'\bdolphin\b',low) and not re.search(r'\bglobal\b',low): options['portal']='Dolphin portal'
     elif re.search(r'\bglobal\b',low) and not re.search(r'\bdolphin\b',low): options['portal']='Global portal'
-    # Explicit shared defaults only; values in actual passenger forms are not interpreted as common defaults.
-    defaults=options.setdefault('defaults',{})
-    for line in text.splitlines():
-        m=re.match(r'\s*(?:common\s+|all (?:passengers|rows)\s+)(start date|end date|travel start date|travel end date|address|cr(?: reference(?: number)?)?)\s*[:=]\s*(.+)\s*$',line,re.I)
-        if not m:
-            m=re.match(r'\s*(start date|end date|travel start date|travel end date|address|cr(?: reference(?: number)?)?)\s+for all\s*[:=]\s*(.+)\s*$',line,re.I)
-        if m:
-            field=m.group(1).lower();key='start_date' if 'start' in field else 'end_date' if 'end' in field else 'address_line_1' if field=='address' else 'cr_reference';defaults[key]=m.group(2).strip()
+    # Explicit shared defaults only; retain per-passenger values.
+    shared, _ = _shared_fields(text)
+    options.setdefault('defaults',{}).update(shared)
     if re.search(r'\bhub[ -]?wise\b|\bby hub\b|\bgroup(?:ed)? by hub\b',low): options['hub_wise']=True
     if re.search(r'\b(?:flat|no hub|single folder|without hub)\b',low): options['hub_wise']=False
     if awaiting=='hub_wise' and low in ('yes','y','yes please','group','grouped'): options['hub_wise']=True
@@ -131,12 +176,33 @@ def _append_requested(command):
 def _apply_missing_defaults(records, options):
     from modules.pax.normalizer import normalize_date
     updated=records.copy()
-    fields={"start_date","end_date","address_line_1","cr_reference"}
+    from modules.pax.config import DEFAULT_VALUES
+    fields={"start_date","end_date","address_line_1","cr_reference","email","mobile_number"}
     for field,value in (options.get("defaults") or {}).items():
         if field not in fields or field not in updated.columns or not value:continue
         if field in ("start_date","end_date"):value=normalize_date(value)
-        missing=updated[field].fillna("").astype(str).str.strip().eq("")
+        current=updated[field].fillna("").astype(str).str.strip()
+        missing=current.eq("")
+        if field in ("email","mobile_number"):
+            missing |= current.str.casefold().eq(DEFAULT_VALUES[field].casefold())
         updated.loc[missing,field]=value
+        if field=="address_line_1" and missing.any() and "pincode" in updated.columns:
+            # Apply location logic when a common address arrives after OCR.
+            pin = re.search(r"\b\d{6}\b",value)
+            if pin:
+                missing_pin = missing & updated["pincode"].fillna("").astype(str).str.strip().eq("")
+                updated.loc[missing_pin,"pincode"]=pin.group()
+                try:
+                    from modules.assistant_actions import PIN_MASTER
+                    from modules.pax.lookup import PinLookup
+                    location=PinLookup(PIN_MASTER).get_location(pin.group())
+                    for key in ("city","district","state","country"):
+                        if key in updated and location.get(key):
+                            blank = missing_pin & updated[key].fillna("").astype(str).str.strip().eq("")
+                            updated.loc[blank,key]=location[key]
+                except (OSError, ValueError, KeyError):
+                    # Preserve the supplied address/PIN; validation flags unknown location.
+                    pass
     return updated
 
 
@@ -155,7 +221,12 @@ def _apply_active_common_details(state, text):
     current=validate_intake(records)
     original=state.get("issues")
     if original is not None and "row_index" in original.columns:
-        current=pd.concat([original[original["row_index"].isna()],current],ignore_index=True)
+        source=original[original["row_index"].isna()]
+        from modules.pax.config import DEFAULT_VALUES
+        for field in ("email","mobile_number"):
+            if field in updated.get("defaults",{}) and not records[field].eq(DEFAULT_VALUES[field]).any():
+                source=source[~(source["field"].eq(field) & source["issue"].eq("Portal fallback value inserted; confirm before issuance"))]
+        current=pd.concat([source,current],ignore_index=True)
     state["records"]=records;state["issues"]=current;state["options"]=updated
     result=_export_with_batches(records,current,updated)
     result["message"]="Common details applied only to missing passenger values. "+result["message"]
@@ -179,10 +250,10 @@ def _append_turn(state, text, attachments, data, command):
         return _reply('Unsupported intake file(s): '+', '.join(invalid)+f'. Your existing {count} passenger record(s) are unchanged.')
     from copy import deepcopy
     options=deepcopy(state['options'])
-    _parse_options(text, options, instruction=command if data else text)
+    _parse_options(text, options, instruction=command)
     try:
         from modules.assistant_actions import append_intake_result
-        result=append_intake_result(_apply_missing_defaults(state['records'],options),state['issues'],staged['files'],text if data else '',options)
+        result=append_intake_result(_apply_missing_defaults(state['records'],options),state['issues'],staged['files'],_shared_fields(text)[1] if data else '',options)
     except Exception as exc:
         state['awaiting']='append_files'
         return _reply(f'I could not add these inputs ({type(exc).__name__}). Your existing {count} passenger record(s) are unchanged. Please retry the new files.')
@@ -315,12 +386,12 @@ def _chain_continue(state, text, attachments, data=False, executor=None):
     first=chain["first"]
     old_waiting=state.get("awaiting")
     options=state["options"]
-    _parse_options(text, options, old_waiting, instruction=text.splitlines()[0] if data else text)
+    _parse_options(text, options, old_waiting, instruction=_shared_fields(text)[1].splitlines()[0] if data else _shared_fields(text)[1])
     first_result=None
     if chain["stage"]=="first":
         err=_add_files(state, attachments)
         if err: return _reply(err)
-        if first=="intake" and data: state["pasted"]=(state["pasted"]+"\n"+text).strip()
+        if first=="intake" and data: state["pasted"]=(state["pasted"]+"\n"+_shared_fields(text)[1]).strip()
         invalid=[n for n,_ in state["files"] if Path(n).suffix.lower() not in SUPPORTED[first]]
         if invalid:
             state["files"]=[(n,b) for n,b in state["files"] if n not in invalid]
@@ -445,8 +516,9 @@ def advance(state, text='', attachments=(), executor=None):
         state['options']['portal']=portal
         return export_intake_result(state['records'],state['issues'],portal)
     # Separate the instruction from pasted data: never send the remaining rows to a model.
-    data=_data_like(text)
-    command=text.splitlines()[0] if data else text
+    _, clean_text=_shared_fields(text)
+    data=_data_like(clean_text)
+    command=clean_text.splitlines()[0] if data else clean_text
     if data and re.match(r'(?i)^(?:name|passport|pax|dob|date of birth)\b',command):command=''
     detected,notice=classify(command)
     if 'do not issue' in notice:
@@ -515,11 +587,12 @@ def advance(state, text='', attachments=(), executor=None):
     if route: state['route']=route
     err=_add_files(state,attachments)
     if err:return _reply(err)
-    if data:state['pasted']=(state['pasted']+'\n'+text).strip()
+    if data:state['pasted']=(state['pasted']+'\n'+_shared_fields(text)[1]).strip()
     if not state.get('route'):
+        _parse_options(text,state['options'],waiting,instruction=command)
         state['awaiting']='command'
         return _reply('What should I do with these files? Ask me to format passenger details, merge policy reports, download policy PDFs, split PDFs or merge PDFs.')
-    route=state['route'];options=_parse_options(text,state['options'],waiting,instruction=command if data else text)
+    route=state['route'];options=_parse_options(text,state['options'],waiting,instruction=command)
     if route=='intake' and 'portal' not in options:
         state['awaiting']='portal';return _reply('Which output format should I prepare: **Dolphin XLSX** or **Global CSV**?')
     if route=='split' and 'split_mode' not in options:
