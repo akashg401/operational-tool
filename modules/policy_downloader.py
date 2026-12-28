@@ -1,4 +1,5 @@
 import csv
+import math
 import re
 import shutil
 import tempfile
@@ -77,26 +78,61 @@ def read_policy_file(uploaded_file):
     return pd.read_excel(uploaded_file, sheet_name=sheet_name)
 
 
-def get_policy_summary(df):
-    total_policies = len(df)
-    charge_col = next(
-        (
-            col for col in df.columns
-            if any(term in str(col).casefold() for term in ("charge", "premium", "amount"))
-        ),
+def _premium_column_index(headers):
+    """Use the same charge/premium/amount header convention as the original downloader."""
+    return next(
+        (i for i, col in enumerate(headers)
+         if any(term in str(col).casefold() for term in ("charge", "premium", "amount"))),
         None,
     )
-    if charge_col is None:
-        return total_policies, 0
-    charges = (
-        df[charge_col]
-        .fillna("")
-        .astype(str)
-        .str.replace(r"[^\d.\-]", "", regex=True)
-        .str.strip()
-    )
-    total_charges = float(pd.to_numeric(charges, errors="coerce").fillna(0).sum())
-    return total_policies, total_charges
+
+
+def _parse_premium(value):
+    """Recognize numeric amounts and common INR formatting; unknown is not zero."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = re.sub(r"(?:₹|\bINR\b|\bRs\.?)", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"[,\s]", "", value)
+        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value):
+            return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def get_policy_summary(df):
+    """Original summary API retained for compatibility with callers using raw reports."""
+    charge_idx = _premium_column_index(df.columns)
+    if charge_idx is None:
+        return len(df), 0
+    charges = [_parse_premium(value) for value in df.iloc[:, charge_idx]]
+    return len(df), sum((v for v in charges if v is not None), 0.0)
+
+
+def get_download_summary(link_df):
+    """Totals for the exact rows the downloader processes, including failed links.
+
+    The third return value counts rows with no readable premium. An entirely
+    missing amount column is unknown, not a known zero.
+    """
+    values = link_df.get("premium_amount")
+    parsed = [] if values is None else [_parse_premium(value) for value in values]
+    known = [value for value in parsed if value is not None]
+    return len(link_df), sum(known, 0.0) if known else None, len(link_df) - len(known)
+
+
+def format_policy_premium(total, missing):
+    """Shared Classic and AG display of amount availability."""
+    if total is None:
+        return "Not available (no readable premium values)"
+    formatted = f"₹{total:,.2f}"
+    if missing:
+        formatted += f" (partial; {missing} row(s) without a readable premium)"
+    return formatted
+
 
 
 def _text_value(value):
@@ -112,6 +148,10 @@ def read_policy_links(uploaded_file):
     workbook = load_workbook(uploaded_file, data_only=True, read_only=False)
     ws = _select_sheet(workbook)
     header_row, positions = _detect_columns(ws)
+    charge_idx = _premium_column_index(
+        [ws.cell(header_row, col).value for col in range(1, ws.max_column + 1)]
+    )
+    charge_column = charge_idx + 1 if charge_idx is not None else None
     records = []
 
     for row_idx in range(header_row + 1, ws.max_row + 1):
@@ -146,13 +186,14 @@ def read_policy_links(uploaded_file):
             "traveller_name": traveller_name,
             "url": url,
             "hub_name": hub_name,
+            "premium_amount": _parse_premium(ws.cell(row_idx, charge_column).value) if charge_column else None,
             "is_valid": not invalid_reasons,
             "validation_error": "; ".join(invalid_reasons),
         })
 
     workbook.close()
     return pd.DataFrame(records, columns=[
-        "policy_number", "traveller_name", "url", "hub_name", "is_valid", "validation_error",
+        "policy_number", "traveller_name", "url", "hub_name", "premium_amount", "is_valid", "validation_error",
     ])
 
 

@@ -1712,7 +1712,8 @@ if st.session_state["page"] == "policy":
         import hashlib
         import shutil
         from modules.policy_downloader import (
-            get_policy_summary,
+            get_download_summary,
+            format_policy_premium,
             read_policy_file,
             read_policy_links,
         )
@@ -1730,16 +1731,17 @@ if st.session_state["page"] == "policy":
             st.error(f"Could not read policy workbook: {exc}")
             link_df = None
         else:
-            policies, charges = get_policy_summary(df)
+            policies, charges, missing_premium = get_download_summary(link_df)
+            charges_text = format_policy_premium(charges, missing_premium)
             col1, col2 = st.columns(2)
             with col1:
                 st.metric("Policies Issued", policies)
             with col2:
-                st.metric("Charges", f"₹{charges:,.2f}")
+                st.metric("Charges", charges_text)
 
             st.text_area(
                 "Mail Summary",
-                f"Policies Issued: {policies}\nCharges: ₹{charges:,.2f}",
+                f"Policies Issued: {policies}\nCharges: {charges_text}",
                 height=100,
             )
             valid_count = int(link_df["is_valid"].sum()) if not link_df.empty else 0

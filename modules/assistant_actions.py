@@ -786,11 +786,17 @@ def _download_policies(files, options):
     if not frames:
         return _result("Upload a valid policy report with Policy Path hyperlinks.", _issue_output(input_issues), issues=input_issues)
     links = pd.concat(frames, ignore_index=True)
+    policy_count, premium_total, missing_premium = downloader.get_download_summary(links)
+    summary = (f"Total policies: {policy_count:,}\n\n"
+               f"Total premium: {downloader.format_policy_premium(premium_total, missing_premium)}"
+               "\n\nReport totals include all readable policy rows, regardless of PDF download success.")
+    if source_failures:
+        summary += f"\n\nTotals exclude {len(source_failures)} unreadable or empty input report(s)."
     # Keep external signed URLs out of preview and QC reports.
     preview = links.drop(columns=["url"], errors="ignore")
     if not links["is_valid"].any():
         invalid = links[["policy_number", "traveller_name", "validation_error"]].rename(columns={"validation_error": "reason"})
-        return _result("No valid policy hyperlinks were found; no network download was attempted.",
+        return _result(summary + "\n\nNo valid policy hyperlinks were found; no network download was attempted.",
                        [*_issue_output(input_issues), _output("failure_report.csv", _csv(invalid), MIME_CSV)],
                        preview=preview, issues=input_issues)
     path = None
@@ -798,13 +804,14 @@ def _download_policies(files, options):
         path, downloaded, failed, elapsed, failures = downloader.download_policy_pdfs(
             links, hub_wise=bool(options.get("hub_wise", False)))
         path = Path(path)
+        zip_name = path.name  # Keep the safe, Classic downloader-generated filename.
         zip_bytes = path.read_bytes()
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
             if archive.testzip():
                 raise ValueError("Generated ZIP failed integrity check")
         failure_df = pd.DataFrame(failures, columns=["policy_number", "traveller_name", "reason"])
     except Exception as exc:
-        return _result(f"Policy download could not finish ({type(exc).__name__}); no complete ZIP is available.",
+        return _result(summary + f"\n\nPolicy download could not finish ({type(exc).__name__}); no complete ZIP is available.",
                        _issue_output(input_issues), preview=preview, issues=input_issues)
     finally:
         if path is not None:
@@ -816,12 +823,12 @@ def _download_policies(files, options):
                     shutil.rmtree(folder, ignore_errors=True)
             except OSError:
                 pass
-    message = f"Policy download finished: {downloaded} downloaded, {failed} failed."
+    message = summary + f"\n\nPolicy download finished: {downloaded} downloaded, {failed} failed."
     if source_failures:
         message += f" {len(source_failures)} input report(s) were unreadable."
     if downloaded == 0:
         message += " The ZIP includes the failure report; no policy PDFs were downloaded."
-    return _result(message, [_output("Downloaded_Policies.zip", zip_bytes, MIME_ZIP),
+    return _result(message, [_output(zip_name, zip_bytes, MIME_ZIP),
                              *_issue_output(failure_df, "failure_report.csv"), *_issue_output(input_issues)],
                    preview=preview, issues=input_issues)
 
