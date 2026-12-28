@@ -23,6 +23,7 @@ from modules.pax.config import CANONICAL_COLUMNS, DEFAULT_VALUES, HEADER_MAPPING
 from modules.pax.exporter import export_old_portal
 from modules.pax.normalizer import normalize_date
 from modules.pax.validators import validate_row
+from modules.passport_intake import IMAGE_SUFFIXES, parse_passport_text, merge_passport_rows
 
 EXTRA_FIELDS = [
     "given_name", "surname", "university_name", "university_address",
@@ -397,22 +398,33 @@ def _pdf_parse_text(text, source, page_name, issues):
     return _parse_text("\n".join(rewritten), source, page_name, issues)
 
 
-def _ocr_page(page, timeout):
-    """Render a page using PDFium; transcribe locally using Tesseract TSV.
-
-    Input and output are pipes, not customer-data files. Return plain and
-    spatially aligned text plus confidence diagnostics.
-    """
+def _ocr_page_image(page):
     width = max(float(page.width), 1)
     height = max(float(page.height), 1)
-    # Letter/A4 at 200dpi, cap maximum dimension for oversize drawings.
     dpi = max(1, min(200, int(2400 * 72 / max(width, height))))
+    return page.to_image(resolution=dpi).original.convert("RGB")
+
+
+def _ocr_page(page, timeout):
+    return _ocr_image(_ocr_page_image(page), timeout)
+
+
+def _ocr_image(image, timeout, mrz=False):
+    """Local in-memory Tesseract; optional lower-page MRZ-focused pass."""
+    from PIL import ImageOps
+    image = ImageOps.grayscale(image)
+    if mrz:
+        image=image.crop((0,int(image.height*.42),image.width,image.height))
+        image=ImageOps.autocontrast(image)
     png = io.BytesIO()
-    page.to_image(resolution=dpi).original.convert("RGB").save(png, format="PNG")
+    image.save(png, format="PNG")
     # Language is deliberately fixed to English; additional OCR language packs
     # are not silently downloaded or sent to an external service.
+    args=["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"]
+    if mrz:
+        args.extend(["-c","tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<"])
     result = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
+        args+["tsv"],
         input=png.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=max(1, timeout), check=True, env={**os.environ, "OMP_THREAD_LIMIT": "2"},
     )
@@ -500,6 +512,77 @@ def _pdf_form_pages(data, filename, issues):
     return results
 
 
+def _passport_records(text, filename, location, issues, mrz_text="", image_hint=False):
+    recognized, rows, notices = parse_passport_text(text,mrz_text,image_hint)
+    if not recognized:
+        return False,[]
+    # Mark records explicitly as passport sources; this marker also survives
+    # the review dataframe and lets later AG chat turns associate pages.
+    label = location + " · Passport copy"
+    if image_hint:label += " OCR"
+    recs=[]
+    for i,row in enumerate(rows,1):
+        record=_record(filename,label,i);record.update(row);recs.append(record)
+    for severity,field,reason in notices:
+        issues.append(_issue(severity,field,reason,_record(filename,label,"")))
+    return True,recs
+
+
+def _ocr_passport(image, timeout):
+    """Use normal text plus an optional MRZ pass, bounded by one deadline."""
+    deadline=time.monotonic()+timeout
+    text,confidence,low_fraction=_ocr_image(image,max(1,timeout))
+    recognized, rows, notices=parse_passport_text(text,image_hint=True)
+    mrz_text=""
+    if time.monotonic()<deadline and (recognized or not rows):
+        try:
+            mrz_text,_,_=_ocr_image(image,max(1,deadline-time.monotonic()),mrz=True)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+            pass
+    return text,mrz_text,confidence,low_fraction
+
+
+def _parse_image(filename, data, issues):
+    from PIL import Image, ImageOps
+    if not shutil.which("tesseract"):
+        issues.append(_issue("warning","input","Local Tesseract OCR unavailable; cannot read image",_record(filename,"Image","")))
+        return []
+    records=[]
+    deadline=time.monotonic()+PDF_MAX_SECONDS
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if img.width*img.height>30_000_000:
+                raise ValueError("oversized image")
+            count=getattr(img,"n_frames",1)
+            if count>PDF_MAX_OCR_PAGES:
+                issues.append(_issue("warning","input","Image contains too many frames; split it into smaller files",_record(filename,"Image","")))
+            for n in range(min(count,PDF_MAX_OCR_PAGES)):
+                remaining=min(PDF_OCR_SECONDS*2,deadline-time.monotonic())
+                if remaining<=0:
+                    issues.append(_issue("warning","input","Image OCR time limit reached",_record(filename,"Image","")))
+                    break
+                img.seek(n)
+                page=ImageOps.exif_transpose(img).convert("RGB")
+                page.thumbnail((2400,2400))
+                location=f"Image {n+1}"
+                text,mrz_text,confidence,low_fraction=_ocr_passport(page,remaining)
+                recognized,parsed=_passport_records(text,filename,location,issues,mrz_text,image_hint=True)
+                if not recognized:
+                    parsed=_pdf_parse_text(text,filename,location+" · OCR",issues)
+                records.extend(parsed)
+                if not parsed:
+                    issues.append(_issue("warning","input","Image yielded no identifiable passenger record; verify or upload a clearer copy",_record(filename,location,"")))
+                else:
+                    reason=("Low-confidence OCR; verify all extracted values" if confidence<80 or low_fraction>.15 else
+                            "OCR transcription; verify names, passport numbers, dates and addresses against the original copy")
+                    issues.append(_issue("warning","input",reason,_record(filename,location,"")))
+    except subprocess.TimeoutExpired:
+        issues.append(_issue("warning","input","Image OCR timed out; use a clearer/smaller copy",_record(filename,"Image","")))
+    except Exception as exc:
+        issues.append(_issue("error","input",f"Cannot read image ({type(exc).__name__}); verify format and clarity",_record(filename,"Image","")))
+    return records
+
+
 def _parse_pdf(filename, data, issues):
     """Collect page-level candidates from text tables, forms and scanned pages."""
     import pdfplumber
@@ -526,10 +609,25 @@ def _parse_pdf(filename, data, issues):
                 page_results = []
                 parsed_boxes = []
                 try:
+                    # Passport MRZ/labels take precedence over generic passenger
+                    # form parsing so issue/expiry cannot be mistaken for travel.
+                    passport_text=page.extract_text(layout=True) or ""
+                    recognized,passport_rows=_passport_records(passport_text,filename,f"Page {page_num}",issues)
+                    if recognized and passport_rows:
+                        records.extend(passport_rows)
+                        continue
+                    if recognized and not page.images:
+                        continue
+                    if recognized:
+                        # No extractable identity, but scanned content may contain
+                        # the missing fields. Skip generic fallback for this page.
+                        raise_passport_ocr=True
+                    else:
+                        raise_passport_ocr=False
                     # First try actual ruled tables. Once recognized, remove
                     # their glyphs from text extraction to prevent a second
                     # interpretation of the same rows.
-                    for table_no, table in enumerate(page.find_tables(), 1):
+                    for table_no, table in enumerate(page.find_tables() if not raise_passport_ocr else [], 1):
                         candidate_issues = []
                         matrix = table.extract()
                         candidate = _parse_matrix(matrix, filename, f"Page {page_num} · Table {table_no}", candidate_issues)
@@ -552,7 +650,7 @@ def _parse_pdf(filename, data, issues):
                         remainder = page
                     remainder_text = remainder.extract_text(layout=True) or ""
                     candidate_issues = []
-                    text_records = _pdf_parse_text(remainder_text, filename, f"Page {page_num} · Text", candidate_issues)
+                    text_records = [] if raise_passport_ocr else _pdf_parse_text(remainder_text, filename, f"Page {page_num} · Text", candidate_issues)
                     # Spatial text extraction occasionally includes boundary glyphs.
                     # Suppress only records whose identity plus all non-empty fields
                     # already agree with a table record on this same page.
@@ -569,7 +667,7 @@ def _parse_pdf(filename, data, issues):
                     # scanned form under a printed page heading or stamp.
                     image_area = sum(max(0, float(img.get("width", 0))) * max(0, float(img.get("height", 0)))
                                      for img in page.images)
-                    has_scan = len(remainder_text.strip()) < 25 or image_area > page.width * page.height * .15
+                    has_scan = raise_passport_ocr or len(remainder_text.strip()) < 25 or image_area > page.width * page.height * .15
                     if not has_scan:
                         _pdf_issue(issues, filename, page_num, "warning",
                                    "Text exists on this PDF page but no recognizable passenger table or labeled form was found; review manually")
@@ -587,9 +685,19 @@ def _parse_pdf(filename, data, issues):
                         _pdf_issue(issues, filename, page_num, "warning", "PDF time limit reached before OCR; review page manually", "OCR")
                         continue
                     try:
-                        ocr_text, confidence, low_fraction = _ocr_page(page, timeout)
+                        image=_ocr_page_image(page)
+                        ocr_text, confidence, low_fraction = _ocr_image(image,timeout)
                         ocr_issues = []
-                        ocr_records = _pdf_parse_text(ocr_text, filename, f"Page {page_num} · OCR", ocr_issues)
+                        recognized, _, _ = parse_passport_text(ocr_text,image_hint=True)
+                        mrz_text=""
+                        if recognized or raise_passport_ocr:
+                            try:
+                                mrz_text,_,_=_ocr_image(image,min(PDF_OCR_SECONDS,max(1,deadline-time.monotonic())),mrz=True)
+                            except (subprocess.TimeoutExpired,subprocess.CalledProcessError,OSError):
+                                pass
+                        recognized,ocr_records=_passport_records(ocr_text,filename,f"Page {page_num}",ocr_issues,mrz_text,image_hint=True)
+                        if not recognized:
+                            ocr_records = _pdf_parse_text(ocr_text, filename, f"Page {page_num} · OCR", ocr_issues)
                         issues.extend(ocr_issues)
                         if not ocr_records:
                             _pdf_issue(issues, filename, page_num, "warning", "OCR could not identify labeled passenger data; review the scanned page manually", "OCR")
@@ -640,6 +748,8 @@ def _parse_file(filename, data, issues):
             issues.append(_issue("error", "input", f"Cannot read spreadsheet: {type(exc).__name__}", _record(filename, "", "")))
     elif suffix == ".pdf":
         records.extend(_parse_pdf(filename, data, issues))
+    elif suffix in IMAGE_SUFFIXES:
+        records.extend(_parse_image(filename,data,issues))
     elif suffix == ".docx":
         try:
             from docx import Document
@@ -887,7 +997,9 @@ def combine_reviewed_intake(previous, incoming, previous_issues=None, incoming_i
     for report in (previous_issues, incoming_issues):
         if report is not None and not report.empty and "row_index" in report.columns:
             notices.extend(report[report["row_index"].isna()].to_dict("records"))
-    rows = _deduplicate(merged.to_dict("records"), notices)
+    rows=merge_passport_rows(merged.to_dict("records"),lambda severity,field,reason,row:notices.append(_issue(severity,field,reason,row)),
+                             placeholders={k:DEFAULT_VALUES[k] for k in ("mobile_number","email","nominee","nominee_relation")})
+    rows = _deduplicate(rows, notices)
     records = pd.DataFrame(rows, columns=merged.columns)
     source_issues = pd.DataFrame(notices, columns=ISSUE_COLUMNS)
     current = validate_intake(records)
@@ -918,6 +1030,7 @@ def collect_intake(files=(), pasted_text="", defaults=None, pin_master_path=None
             lookup = PinLookup(pin_master_path)
         except Exception as exc:
             issues.append(_issue("warning", "pincode", f"PIN master unavailable: {type(exc).__name__}"))
+    raw=merge_passport_rows(raw,lambda severity,field,reason,row:issues.append(_issue(severity,field,reason,row)))
     rows = _deduplicate([_normalize(r, defaults, lookup, issues) for r in raw], issues)
     df = pd.DataFrame(rows, columns=INTAKE_COLUMNS).fillna("")
     report = pd.concat([pd.DataFrame(issues, columns=ISSUE_COLUMNS), validate_intake(df)], ignore_index=True)

@@ -8,9 +8,10 @@ import hashlib
 import re
 from pathlib import Path
 from modules.assistant_engine import classify, ROUTES
+from modules.passport_intake import IMAGE_SUFFIXES
 
 ROUTE_NAMES={r.key:r.title for r in ROUTES}
-SUPPORTED={'intake':{'.xlsx','.xls','.docx','.pdf','.csv','.tsv','.txt','.md'},'report_merger':{'.xlsx'},'policy':{'.xlsx'},'split':{'.pdf'},'merge':{'.pdf'}}
+SUPPORTED={'intake':{'.xlsx','.xls','.docx','.pdf','.csv','.tsv','.txt','.md'}|IMAGE_SUFFIXES,'report_merger':{'.xlsx'},'policy':{'.xlsx'},'split':{'.pdf'},'merge':{'.pdf'}}
 MAX_UPLOAD_BYTES=200*1024*1024
 MAX_FILES=50
 MAX_TEXT=150_000
@@ -127,12 +128,46 @@ def _append_requested(command):
                 re.search(r"\b(?:more passengers|more pdfs|same batch|combine with existing|add to existing)\b",low))
 
 
+def _apply_missing_defaults(records, options):
+    from modules.pax.normalizer import normalize_date
+    updated=records.copy()
+    fields={"start_date","end_date","address_line_1","cr_reference"}
+    for field,value in (options.get("defaults") or {}).items():
+        if field not in fields or field not in updated.columns or not value:continue
+        if field in ("start_date","end_date"):value=normalize_date(value)
+        missing=updated[field].fillna("").astype(str).str.strip().eq("")
+        updated.loc[missing,field]=value
+    return updated
+
+
+def _apply_active_common_details(state, text):
+    # Only explicit Common ... / ... for all labels are interpreted; a casual
+    # statement or a pasted passenger field is never applied to the entire batch.
+    from copy import deepcopy
+    old=state["options"]
+    updated=deepcopy(old)
+    _parse_options(text,updated)
+    if updated.get("defaults",{})==old.get("defaults",{}):return None
+    from modules.universal_intake import validate_intake
+    import pandas as pd
+    from modules.assistant_actions import _export_with_batches
+    records=_apply_missing_defaults(state["records"],updated)
+    current=validate_intake(records)
+    original=state.get("issues")
+    if original is not None and "row_index" in original.columns:
+        current=pd.concat([original[original["row_index"].isna()],current],ignore_index=True)
+    state["records"]=records;state["issues"]=current;state["options"]=updated
+    result=_export_with_batches(records,current,updated)
+    result["message"]="Common details applied only to missing passenger values. "+result["message"]
+    return result
+
+
 def _append_turn(state, text, attachments, data, command):
     """Maintain a reviewed intake batch through subsequent uploads and pastes."""
     count=len(state['records'])
     if not attachments and not data:
         state['awaiting']='append_files'
-        return _reply(f'Your current batch has {count} passenger record(s). Attach the additional PDFs/Excel/Word files or paste more passenger details here; I will add them to the same workbook.')
+        return _reply(f'Your current batch has {count} passenger record(s). Attach the additional passport photos/PDFs/Excel/Word files or paste more passenger details here; I will add them to the same workbook.')
     # Use a temporary staging list; an invalid new file must not replace the
     # active batch or remove any of its previously reviewed records.
     staged=new_task()
@@ -147,7 +182,7 @@ def _append_turn(state, text, attachments, data, command):
     _parse_options(text, options, instruction=command if data else text)
     try:
         from modules.assistant_actions import append_intake_result
-        result=append_intake_result(state['records'],state['issues'],staged['files'],text if data else '',options)
+        result=append_intake_result(_apply_missing_defaults(state['records'],options),state['issues'],staged['files'],text if data else '',options)
     except Exception as exc:
         state['awaiting']='append_files'
         return _reply(f'I could not add these inputs ({type(exc).__name__}). Your existing {count} passenger record(s) are unchanged. Please retry the new files.')
@@ -183,7 +218,7 @@ def _download_kind(command, first="report_merger"):
 def _first_chain_route(command, attachments):
     low = command.casefold()
     merge = bool(re.search(r"\b(?:merge|combine|consolidate|append)\b", low))
-    intake = bool(re.search(r"\b(?:passengers?|pax|portal|dolphin|global|omp)\b", low))
+    intake = bool(re.search(r"\b(?:passengers?|pax|portal|dolphin|global|omp|passports?)\b", low))
     if merge and not intake and re.search(r"\b(?:excels?|xlsx|workbooks?|reports?|issuance|assistance programme)\b", low):
         return "report_merger"
     if merge and not intake and re.search(r"\b(?:pdfs?|documents?)\b", low):
@@ -426,6 +461,9 @@ def advance(state, text='', attachments=(), executor=None):
         if followup is not None:return followup
     active=state.get('completed') and state.get('route')=='intake' and state.get('records') is not None
     if active:
+        if not attachments:
+            common_result=_apply_active_common_details(state,text)
+            if common_result is not None:return common_result
         explicit_new=bool(re.search(r"\b(?:new|separate|fresh)\s+(?:task|batch|workbook|file)\b|\bstart over\b",command,re.I))
         if explicit_new:
             state.clear();state.update(new_task())
@@ -495,7 +533,7 @@ def advance(state, text='', attachments=(), executor=None):
         state['awaiting']='files';state['files']=[(n,b) for n,b in state['files'] if n not in bad]
         return _reply('These attachments do not match this task: '+', '.join(bad)+'. Attach '+', '.join(sorted(valid))+' files and send your command again.')
     if not state['files'] and not (route=='intake' and state['pasted']):
-        state['awaiting']='files';return _reply('Attach the files here'+(' or paste passenger details into this chat' if route=='intake' else '')+'. I will process them in this conversation.')
+        state['awaiting']='files';return _reply('Attach the files or passport photos here'+(' or paste passenger details into this chat' if route=='intake' else '')+'. I will process them in this conversation.')
     if route=='merge' and len(state['files'])<2:
         state['awaiting']='files';return _reply('Attach at least two PDF files in the desired order. The first file is already included.')
     if route=='report_merger' and len(state['files'])<2:

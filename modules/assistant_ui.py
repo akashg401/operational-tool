@@ -134,6 +134,7 @@ def quick_choices(state, history):
     if waiting=='command' or not history:
         return [
             ('Passenger intake','format passenger data'),
+            ('Passport copies','extract passport copies to portal format'),
             ('Merge policy reports','merge policy reports'),
             ('Download policies','download policy PDFs'),
             ('Split PDFs','split PDF'),
@@ -195,10 +196,10 @@ def render_assistant():
             st.session_state['operations_chat_task']=new_task();st.session_state['operations_chat_history']=[];st.rerun()
     if not history:
         with st.chat_message('assistant',avatar='🧰'):
-            st.markdown('Hi, I’m **AG**, your operations assistant. What can I do for you? Attach multiple PDF/Excel/Word files with the paperclip or paste data directly. For example:\n\n- Convert these PDFs to Dolphin portal Excel.\n- Merge these reports.\n- Download these policies hub-wise.\n- Split this policy PDF every 4 pages.\n- Merge these PDFs in upload order.')
+            st.markdown('Hi, I’m **AG**, your operations assistant. What can I do for you? Attach multiple PDF/Excel/Word files or passport photos with the paperclip or paste data directly. For example:\n\n- Convert these PDFs to Dolphin portal Excel.\n- Extract passport copies to Dolphin portal Excel; match detail and address pages by passport number.\n- Merge these reports.\n- Download these policies hub-wise.\n- Split this policy PDF every 4 pages.\n- Merge these PDFs in upload order.')
     for i,message in enumerate(history):_draw(message,i)
     selected=_choice_buttons(state,history)
-    value=st.chat_input('Type a command or paste data; attach files here',key='assistant_request',accept_file='multiple',file_type=['pdf','xlsx','xls','docx','csv','tsv','txt','md'])
+    value=st.chat_input('Type a command or paste data; attach files here',key='assistant_request',accept_file='multiple',file_type=['pdf','xlsx','xls','docx','csv','tsv','txt','md','jpg','jpeg','png','webp','tif','tiff','bmp'])
     if selected is not None:text=selected;files=[]
     elif value is None:return
     elif isinstance(value,str):text=value;files=[]

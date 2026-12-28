@@ -126,6 +126,13 @@ def export_intake_result(records, issues, portal="Dolphin portal"):
         message += f" There are {errors} error(s) and {warnings} warning(s); review them before upload."
     else:
         message += " Review the extracted values before uploading."
+    if "source_sheet_name" in records.columns and records["source_sheet_name"].astype(str).str.contains("Passport copy",case=False,regex=False).any():
+        missing_trip = any(field in records.columns and records[field].fillna("").astype(str).str.strip().eq("").any()
+                           for field in ("start_date","end_date"))
+        if missing_trip:
+            message += (" Passport issue/expiry dates are not travel dates. Please provide the actual travel period, "
+                        "e.g. Common start date: 10/01/2027 and Common end date: 24/01/2027 on separate lines, "
+                        "or correct specific rows if the trips differ.")
     return _result(message, [output, *_issue_output(issues, "intake_issues.csv")],
                    preview=records, records=records, issues=issues)
 

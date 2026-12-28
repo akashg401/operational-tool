@@ -14,7 +14,7 @@ class Route:
     examples: tuple[str, ...]
 
 ROUTES = (
-    Route('intake','Universal Passenger Intake','Convert Excel, Word, PDFs and pasted passenger details into portal-ready exports.',('format passengers for dolphin','prepare portal format','convert omp forms to global portal','merge passenger files','extract pax data','convert pasted details to excel','format csv','convert pdf to excel','convert pdfs to excel','convert pdf to portal format')),
+    Route('intake','Universal Passenger Intake','Convert Excel, Word, PDFs, passport photos and pasted passenger details into portal-ready exports.',('format passengers for dolphin','prepare portal format','convert omp forms to global portal','merge passenger files','extract pax data','convert pasted details to excel','format csv','convert pdf to excel','convert pdfs to excel','convert pdf to portal format','extract passport copies','extract passports to excel','read passport images','arrange passport details in portal format')),
     Route('report_merger','Policy Report Merger','Combine issued-policy reports and preserve policy hyperlinks.',('merge policy reports','combine issuance reports','consolidate policy report','merge assistance programme reports')),
     Route('policy','Policy Downloader','Download policy PDFs from a supported report and organize by hub.',('download policies','download policy pdfs','bulk download issued policies','hub wise policy download')),
     Route('split','PDF Splitter','Split combined policy or invoice PDFs.',('split pdf','split merged policy pdf','split invoices','separate policy documents','extract individual policies')),
@@ -22,7 +22,7 @@ ROUTES = (
 )
 
 PATTERNS = {
- 'intake': (r'\b(pax|passengers?|travellers?|travelers?|omp|intake|portal|dolphin|global|passport)\b', r'\b(format|extract|convert|prepare|standardize|standardise|combine|merge|clean|process|excel|csv)\b'),
+ 'intake': (r'\b(pax|passengers?|travellers?|travelers?|omp|intake|portal|dolphin|global|passports?)\b', r'\b(format|extract|convert|prepare|standardize|standardise|combine|merge|clean|process|arrange|pull|read|scan|ocr|excel|csv)\b'),
  'report_merger': (r'\b(reports?|mis|issuance|assistance programme)\b', r'\b(merge|combine|consolidat\w*|append)\b'),
  'policy': (r'\b(polic\w*|issued|hub|assistance programme)\b', r'\b(download|retrieve|fetch|save)\b'),
  'split': (r'\b(split|separate|individual|divide)\b', r'\b(pdf|pdfs|invoice\w*|polic\w*|document\w*)\b'),
