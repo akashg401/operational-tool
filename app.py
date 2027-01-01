@@ -337,7 +337,11 @@ def build_highlighted_excel(
     if portal_key == "new":
         from modules.universal_intake import DOLPHIN_HEADERS, DOLPHIN_FIELDS, export_dolphin_template
         canonical = df.rename(columns=dict(zip(DOLPHIN_HEADERS, DOLPHIN_FIELDS)))
-        return export_dolphin_template(canonical, Path(__file__).resolve().parent / "assets" / "dolphin-template.xlsx")
+        return export_dolphin_template(
+            canonical,
+            Path(__file__).resolve().parent / "assets" / "dolphin-template.xlsx",
+            include_source_sheet="SOURCE SHEET NAME" in df.columns,
+        )
 
     # ----------------------------
     # GLOBAL PORTAL
@@ -935,11 +939,6 @@ def run_csv_formatter():
                     ]
 
                     batch_df = batch_df.copy()
-
-                    if "SOURCE SHEET NAME" in batch_df.columns:
-                        batch_df = batch_df.drop(
-                            columns=["SOURCE SHEET NAME"]
-                        )
 
                     batch_name = (
                         f"{original_file_name}"

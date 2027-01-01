@@ -19,9 +19,10 @@ from openpyxl import load_workbook
 from openpyxl.styles.numbers import is_date_format
 
 from modules.excel_view import reset_sheet_view
+from modules.pax.address import strip_address_suffix
 from modules.pax.config import CANONICAL_COLUMNS, DEFAULT_VALUES, HEADER_MAPPING, RELATIONSHIP_MAP
 from modules.pax.exporter import export_old_portal
-from modules.pax.normalizer import normalize_date
+from modules.pax.normalizer import normalize_date, strip_date_wrapping_quotes
 from modules.pax.validators import validate_row
 from modules.passport_intake import IMAGE_SUFFIXES, parse_passport_text, merge_passport_rows
 
@@ -795,7 +796,7 @@ def _gender(value):
 
 
 def _one_date(text, year=None):
-    text = _string(text)
+    text = strip_date_wrapping_quotes(_string(text))
     if not text:
         return ""
     for fmt in ("%d %b %y", "%d %B %y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y", "%d %B %Y"):
@@ -869,6 +870,7 @@ def _normalize(rec, defaults, lookup, issues):
         if not row[field] and defaults.get(field):
             row[field] = _string(defaults[field])
             issues.append(_issue("info", field, "Filled from explicit common default", row))
+        row[field] = strip_date_wrapping_quotes(row[field])
         if field == "dob" and (re.fullmatch(r"\d{1,2}[/.-]\d{1,2}", row[field]) or re.fullmatch(r"\d{1,2} [A-Za-z]+", row[field])):
             issues.append(_issue("error", field, "DOB year missing", row))
         else:
@@ -1110,8 +1112,8 @@ def _shared_strings(payload):
     return out_buffer.getvalue()
 
 
-def export_dolphin_template(df, template):
-    """Exact 37-column Sheet1, retaining original styles without retaining sample values."""
+def export_dolphin_template(df, template, include_source_sheet=False):
+    """Exact 37-column Sheet1, optionally followed by a reference-only source sheet column."""
     if isinstance(template, (str, Path)):
         workbook = load_workbook(template, keep_links=False)
     elif isinstance(template, bytes):
@@ -1127,6 +1129,11 @@ def export_dolphin_template(df, template):
         raise ValueError("Dolphin template must retain the exact approved 37 headers")
     styles = [copy(sheet.cell(2, i)._style) for i in range(1, 38)]
     height = sheet.row_dimensions[2].height
+    # Optional reference column is appended after, never interleaved with portal headers.
+    if include_source_sheet:
+        header = sheet.cell(1, 38, "SOURCE SHEET NAME")
+        header._style = copy(sheet.cell(1, 37)._style)
+        sheet.column_dimensions["AL"].width = 28
     # Delete old sample rows and their comments/hyperlinks. Keep headers and styles.
     if sheet.max_row > 1:
         sheet.delete_rows(2, sheet.max_row - 1)
@@ -1136,7 +1143,13 @@ def export_dolphin_template(df, template):
         for col, field in enumerate(DOLPHIN_FIELDS, 1):
             cell = sheet.cell(row_index, col)
             cell._style = styles[col - 1]
-            value = _string(row.get(field, ""))
+            if field in ("start_date", "end_date", "dob"):
+                # The template adds an Excel apostrophe prefix to date cells.
+                # Keep the date style/format but clear that prefix, even on blanks.
+                cell.quotePrefix = False
+            # Keep the original address in editable intake records. Export the
+            # street/locality only after current location columns are known.
+            value = strip_address_suffix(row) if field == "address_line_1" else _string(row.get(field, ""))
             if field == "past_illness" and not value:
                 value = DEFAULT_VALUES["past_illness"]
             if field in ("city", "district") and value == ".":
@@ -1144,6 +1157,7 @@ def export_dolphin_template(df, template):
             if not value:
                 continue
             if field in ("start_date", "end_date", "dob"):
+                value = normalize_date(value, allow_partial=False)
                 try:
                     parsed_date = datetime.strptime(value, "%d/%m/%Y")
                 except ValueError:
@@ -1153,6 +1167,10 @@ def export_dolphin_template(df, template):
                     continue
             cell.value = value
             # Do not let user data beginning '=' become a spreadsheet formula.
+            cell.data_type = "s"
+        if include_source_sheet:
+            cell = sheet.cell(row_index, 38)
+            cell.value = _string(row.get("source_sheet_name", row.get("SOURCE SHEET NAME", "")))
             cell.data_type = "s"
     reset_sheet_view(sheet)
     out = io.BytesIO()

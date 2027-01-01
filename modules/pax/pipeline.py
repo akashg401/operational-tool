@@ -1,53 +1,13 @@
 from modules.pax.reader import read_excel_file
 from modules.pax.header_mapper import map_headers
 from modules.pax.normalizer import normalize_address, normalize_dataframe, normalize_date
+from modules.pax.address import strip_address_suffix
 from modules.pax.validators import generate_error_report
 from modules.pax.global_defaults import apply_global_defaults
 from modules.pax.exporter import export_old_portal, export_new_portal
 
 import pandas as pd
 import re
-
-
-INDIAN_STATE_NAMES = {
-    "ANDHRA PRADESH",
-    "ARUNACHAL PRADESH",
-    "ASSAM",
-    "BIHAR",
-    "CHHATTISGARH",
-    "GOA",
-    "GUJARAT",
-    "HARYANA",
-    "HIMACHAL PRADESH",
-    "JHARKHAND",
-    "KARNATAKA",
-    "KERALA",
-    "MADHYA PRADESH",
-    "MAHARASHTRA",
-    "MANIPUR",
-    "MEGHALAYA",
-    "MIZORAM",
-    "NAGALAND",
-    "ODISHA",
-    "ORISSA",
-    "PUNJAB",
-    "RAJASTHAN",
-    "SIKKIM",
-    "TAMIL NADU",
-    "TELANGANA",
-    "TRIPURA",
-    "UTTAR PRADESH",
-    "UTTARAKHAND",
-    "WEST BENGAL",
-    "DELHI",
-    "JAMMU AND KASHMIR",
-    "LADAKH",
-    "PUDUCHERRY",
-    "CHANDIGARH",
-    "ANDAMAN AND NICOBAR ISLANDS",
-    "DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
-    "LAKSHADWEEP",
-}
 
 
 # ---------------------------------------------------
@@ -81,31 +41,7 @@ def normalize_pincode(value):
 
 
 def clean_address_after_lookup(row):
-    address = normalize_address(row.get("address_line_1", ""))
-    pincode = normalize_pincode(row.get("pincode", ""))
-
-    if pincode:
-        address = re.sub(rf"\b{re.escape(pincode)}\b", "", address)
-
-    values_to_remove = {
-        str(row.get("city", "") or "").strip().upper(),
-        str(row.get("district", "") or "").strip().upper(),
-        str(row.get("state", "") or "").strip().upper(),
-        str(row.get("country", "") or "").strip().upper(),
-        "INDIA",
-        "INDIAN",
-    }
-    values_to_remove.update(INDIAN_STATE_NAMES)
-
-    for value in sorted(values_to_remove, key=len, reverse=True):
-        value = str(value or "").strip().upper()
-        if value:
-            address = re.sub(rf"\b{re.escape(value)}\b", "", address)
-    
-    address = re.sub(r"[:;,/\-]+", " ", address)
-
-    address = re.sub(r"\s+", " ", address)
-    return address.strip()
+    return normalize_address(strip_address_suffix(row))
 
 
 def normalize_dates_after_defaults(df):
@@ -256,16 +192,16 @@ def process_file(
                     row.get("pincode", "")
                 )
 
-                if not row.get("city"):
+                if pd.isna(row.get("city")) or not str(row.get("city", "")).strip():
                     row["city"] = location.get("city", "")
 
-                if not row.get("district"):
+                if pd.isna(row.get("district")) or not str(row.get("district", "")).strip():
                     row["district"] = location.get("district", "")
 
-                if not row.get("state"):
+                if pd.isna(row.get("state")) or not str(row.get("state", "")).strip():
                     row["state"] = location.get("state", "")
 
-                if not row.get("country"):
+                if pd.isna(row.get("country")) or not str(row.get("country", "")).strip():
                     row["country"] = location.get("country", "")
 
                 return row
@@ -274,11 +210,12 @@ def process_file(
                 apply_location_lookup,
                 axis=1
             )
-            # Address cleanup AFTER lookup
-            normalized["address_line_1"] = normalized.apply(
-                clean_address_after_lookup,
-                axis=1,
-            )
+        # Address cleanup AFTER PIN extraction/lookup, including files with
+        # their own location columns when no reference workbook is supplied.
+        normalized["address_line_1"] = normalized.apply(
+            clean_address_after_lookup,
+            axis=1,
+        )
 
 
         

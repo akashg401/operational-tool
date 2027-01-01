@@ -1,4 +1,5 @@
 import pandas as pd
+from modules.pax.address import strip_address_suffix
 from modules.pax.config import OLD_PORTAL_COLUMNS, NEW_PORTAL_COLUMNS, DEFAULT_VALUES
 
 
@@ -15,6 +16,8 @@ def export_old_portal(df):
 
     missing = df["past_illness"].fillna("").astype(str).str.strip().eq("")
     df.loc[missing, "past_illness"] = DEFAULT_VALUES["past_illness"]
+    if not df.empty:
+        df["address_line_1"] = df.apply(strip_address_suffix, axis=1)
     export_df = df[OLD_PORTAL_COLUMNS]
 
     export_df = export_df.rename(columns={

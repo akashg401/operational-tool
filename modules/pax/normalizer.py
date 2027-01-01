@@ -3,12 +3,12 @@ import pandas as pd
 from datetime import datetime
 import unicodedata
 
+from modules.pax.address import strip_address_suffix
 from modules.pax.config import (
     DEFAULT_VALUES,
     GENDER_KEYWORDS,
     ALLOWED_GENDERS,
     RELATIONSHIP_MAP,
-    ADDRESS_REMOVE_WORDS,
 )
 
 
@@ -98,58 +98,30 @@ def normalize_address(
     country=""
 ):
 
+    # Do not replace label substrings (CITY, PIN, DIST, etc.) inside actual
+    # street or building names. Keep slash/hyphen in addresses like 601-B.
     value = clean_text(value).upper()
-
-    for word in ADDRESS_REMOVE_WORDS:
-        value = value.replace(word, "")
-
-    value = re.sub(r"[:;,]+", " ", value)
-
-    value = re.sub(
-        r"[|.:;]",
-        " ",
-        value
-    )
-
-    value = re.sub(
-        r"\s+",
-        " ",
-        value
-    )
-
-    for item in [
-        city,
-        district,
-        state,
-        country
-    ]:
-
-        item = str(item).strip().upper()
-
-        if item:
-
-            value = re.sub(
-                rf"\b{re.escape(item)}\b",
-                "",
-                value,
-                flags=re.IGNORECASE
-            )
-
-    value = re.sub(r"\s+", " ", value)
-
-    return value.strip()
+    return strip_address_suffix({
+        "address_line_1": value, "city": city, "district": district,
+        "state": state, "country": country,
+    })
 
 # ---------------------------------------------------
 # Date Normalization
 # ---------------------------------------------------
-def normalize_date(value):
+def strip_date_wrapping_quotes(value):
+    """Remove literal Excel/text quote wrappers, not quotes inside other fields."""
+    return str(value).strip(" \t\r\n'\"‘’“”")
+
+
+def normalize_date(value, allow_partial=True):
     if pd.isna(value):
         return ""
 
     if isinstance(value, (pd.Timestamp, datetime)):
         return value.strftime("%d/%m/%Y")
 
-    value = clean_text(value)
+    value = strip_date_wrapping_quotes(clean_text(value))
 
     if not value:
         return ""
@@ -175,6 +147,9 @@ def normalize_date(value):
             return dt.strftime("%d/%m/%Y")
         except:
             continue
+
+    if not allow_partial:
+        return value
 
     try:
         dt = datetime.strptime(value, "%d/%m")
@@ -423,86 +398,9 @@ def normalize_dataframe(df):
             )
             
 
-    # -----------------------------
-    # Remove PIN from Address
-    # -----------------------------
-    if (
-        "address_line_1" in df.columns
-        and "pincode" in df.columns
-    ):
-        df["address_line_1"] = df.apply(
-            remove_pincode_from_address,
-            axis=1
-        )
-
-        
-
+    # Keep the full address until PIN extraction and location lookup finish.
     return df
 
 def remove_pincode_from_address(row):
-
-    address = str(
-        row.get("address_line_1", "")
-    ).upper().strip()
-
-    pincode = str(
-        row.get("pincode", "")
-    ).strip()
-
-    city = str(
-        row.get("city", "")
-    ).upper().strip()
-
-    district = str(
-        row.get("district", "")
-    ).upper().strip()
-
-    state = str(
-        row.get("state", "")
-    ).upper().strip()
-
-    country = str(
-        row.get("country", "")
-    ).upper().strip()
-
-    if pincode:
-        address = re.sub(
-            rf"\b{re.escape(pincode)}\b",
-            "",
-            address
-        )
-
-    for value in {
-        city,
-        district,
-        state,
-        country,
-        "INDIA",
-        "INDIAN"
-    }:
-
-        if value:
-
-            address = re.sub(
-                rf"\b{re.escape(value)}\b",
-                "",
-                address,
-                flags=re.IGNORECASE
-            )
-
-    address = re.sub(
-        r"[:;,/\-]+",
-        " ",
-        address
-    )
-
-    address = re.sub(
-        r"\s+",
-        " ",
-        address
-    )
-
-    return address.strip()
-
-import re
-
+    """Compatibility helper; only remove verified trailing postal components."""
+    return strip_address_suffix(row)
