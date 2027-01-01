@@ -82,11 +82,31 @@ def _data_like(text):
     return bool(re.search(r'(?im)^\s*(?:\|\s*)?(?:pax\s*[-#:]?\s*\d+|name(?: as per passport)?|full name|passenger name|passport(?: no| number)?|date of birth|dob|mobile(?: number)?|travel (?:start|end|dates?))\b',text) or (any(c in text for c in ('\t','|',',')) and len(re.findall(r'(?i)\b(?:passport|dob|name|date of birth|gender)\b',text))>=2))
 
 
+def _source_sheet_choice(command):
+    """Only explicit commands can toggle reference-column export."""
+    low = " ".join(command.casefold().split())
+    field = r"source[ _-]+sheet(?:[ _-]+name)?(?:[ _-]+column)?"
+    if re.search(r"\b(?:without|exclude|omit|remove|hide|no|do not include|don't include|not include)\s+(?:the\s+)?" + field + r"\b", low):
+        return False
+    if re.search(r"\b" + field + r"\s*[:=]\s*(?:no|false|off)\b", low):
+        return False
+    if re.search(r"\b(?:include|add|with|show|keep|retain)\s+(?:the\s+)?" + field + r"\b", low):
+        return True
+    if re.search(r"\b" + field + r"\s*[:=]\s*(?:yes|true|on)\b", low):
+        return True
+    if re.fullmatch(field + r"(?:\s+(?:also|please))?[.!]?", low):
+        return True
+    return None
+
+
 def _parse_options(text, options, awaiting=None, instruction=None):
     command=_shared_fields(text)[1] if instruction is None else instruction
     low=' '.join(command.casefold().split())
     if re.search(r'\bdolphin\b',low) and not re.search(r'\bglobal\b',low): options['portal']='Dolphin portal'
     elif re.search(r'\bglobal\b',low) and not re.search(r'\bdolphin\b',low): options['portal']='Global portal'
+    source_sheet_choice = _source_sheet_choice(command)
+    if source_sheet_choice is not None:
+        options['include_source_sheet'] = source_sheet_choice
     # Explicit shared defaults only; retain per-passenger values.
     shared, _ = _shared_fields(text)
     options.setdefault('defaults',{}).update(shared)
@@ -159,8 +179,8 @@ def _explicit_correction(state, text):
     if original is not None and 'row_index' in original.columns:
         source=original[original['row_index'].isna()]
         current=pd.concat([source,current],ignore_index=True)
-    from modules.assistant_actions import export_intake_result
-    result=export_intake_result(records,current,state['options'].get('portal','Dolphin portal'))
+    from modules.assistant_actions import _export_with_batches
+    result=_export_with_batches(records,current,state['options'])
     state['records']=records;state['issues']=current
     result['message']='Correction applied. '+result['message'];return result
 
@@ -511,10 +531,10 @@ def advance(state, text='', attachments=(), executor=None):
     if correction is not None:return correction
     # Re-export the same reviewed intake in another portal format if requested.
     if state.get('completed') and state.get('records') is not None and not attachments and re.fullmatch(r'(?i)(?:export (?:as |to )?)?(?:dolphin(?: portal| xlsx)?|global(?: portal| csv)?)',text):
-        from modules.assistant_actions import export_intake_result
+        from modules.assistant_actions import _export_with_batches
         portal='Global portal' if 'global' in text.casefold() else 'Dolphin portal'
         state['options']['portal']=portal
-        return export_intake_result(state['records'],state['issues'],portal)
+        return _export_with_batches(state['records'],state['issues'],state['options'])
     # Separate the instruction from pasted data: never send the remaining rows to a model.
     _, clean_text=_shared_fields(text)
     data=_data_like(clean_text)
@@ -542,6 +562,10 @@ def advance(state, text='', attachments=(), executor=None):
         else:
             requested=_append_requested(command)
             other_route=detected is not None and detected.key!='intake'
+            if not attachments and not data and not other_route and _source_sheet_choice(command) is not None:
+                from modules.assistant_actions import _export_with_batches
+                _parse_options(text,state['options'],instruction=command)
+                return _export_with_batches(state['records'],state['issues'],state['options'])
             if requested or ((attachments or data) and not other_route):
                 return _append_turn(state,text,attachments,data,command)
             if not other_route and re.search(r"\b(?:download|export|give|prepare)\b.*\b(?:current|final|latest|combined|all|excel|workbook|batch)\b",command,re.I):

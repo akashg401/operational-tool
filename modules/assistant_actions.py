@@ -102,7 +102,7 @@ def _write_pages(reader, start, stop):
     return data.getvalue()
 
 
-def export_intake_result(records, issues, portal="Dolphin portal"):
+def export_intake_result(records, issues, portal="Dolphin portal", include_source_sheet=False):
     """Export reviewed conversational records; unresolved notices remain visible."""
     if records is None or records.empty:
         return _result("No identifiable passenger records were found. Review the source notices and try clearer files or labeled details.",
@@ -111,10 +111,10 @@ def export_intake_result(records, issues, portal="Dolphin portal"):
         return _result("Choose Dolphin portal or Global portal.", preview=records, records=records, issues=issues)
     try:
         if portal == "Dolphin portal":
-            data = export_dolphin_template(records, DOLPHIN_TEMPLATE)
+            data = export_dolphin_template(records, DOLPHIN_TEMPLATE, include_source_sheet=include_source_sheet)
             output = _output("Dolphin_Group_Policy.xlsx", data, MIME_XLSX)
         else:
-            output = _output("Global_Portal.csv", export_global_csv(records), MIME_CSV)
+            output = _output("Global_Portal.csv", export_global_csv(records, include_source_sheet=include_source_sheet), MIME_CSV)
     except Exception as exc:
         return _result(f"Passenger records were extracted, but export failed: {type(exc).__name__}. Review or retry.",
                        _issue_output(issues, "intake_issues.csv"), preview=records, records=records, issues=issues)
@@ -126,6 +126,8 @@ def export_intake_result(records, issues, portal="Dolphin portal"):
         message += f" There are {errors} error(s) and {warnings} warning(s); review them before upload."
     else:
         message += " Review the extracted values before uploading."
+    if include_source_sheet:
+        message += " Included SOURCE SHEET NAME as the final reference column."
     if "source_sheet_name" in records.columns and records["source_sheet_name"].astype(str).str.contains("Passport copy",case=False,regex=False).any():
         missing_trip = any(field in records.columns and records[field].fillna("").astype(str).str.strip().eq("").any()
                            for field in ("start_date","end_date"))
@@ -147,7 +149,8 @@ def _intake(files, pasted_text, options):
 
 def _export_with_batches(records, issues, options):
     portal = options.get("portal", "Dolphin portal")
-    result = export_intake_result(records, issues, portal)
+    include_source_sheet = bool(options.get("include_source_sheet"))
+    result = export_intake_result(records, issues, portal, include_source_sheet=include_source_sheet)
     if options.get("batch_size") and result["outputs"] and records is not None and not records.empty:
         try:
             batch = int(options["batch_size"])
@@ -159,9 +162,9 @@ def _export_with_batches(records, issues, options):
                     for i, start in enumerate(range(0, len(records), batch), 1):
                         part = records.iloc[start:start+batch]
                         if portal == "Dolphin portal":
-                            archive.writestr(f"batch_{i:03d}.xlsx", export_dolphin_template(part, DOLPHIN_TEMPLATE))
+                            archive.writestr(f"batch_{i:03d}.xlsx", export_dolphin_template(part, DOLPHIN_TEMPLATE, include_source_sheet=include_source_sheet))
                         else:
-                            archive.writestr(f"batch_{i:03d}.csv", export_global_csv(part))
+                            archive.writestr(f"batch_{i:03d}.csv", export_global_csv(part, include_source_sheet=include_source_sheet))
                 result["outputs"].append(_output("passenger_batches.zip", b.getvalue(), MIME_ZIP))
                 result["message"] += f" Also prepared {(len(records)+batch-1)//batch} batches."
         except (TypeError, ValueError):

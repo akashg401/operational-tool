@@ -17,6 +17,7 @@ from xml.etree import ElementTree as ET
 import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.styles.numbers import is_date_format
+from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel
 
 from modules.excel_view import reset_sheet_view
 from modules.pax.address import strip_address_suffix
@@ -77,8 +78,11 @@ def _string(value):
 
 
 def _header(value):
-    text = _string(value).lower()
-    text = re.sub(r"\(dd\s*[./-]\s*mm\s*[./-]\s*yyyy\)|\(without code\)", "", text)
+    text = _string(value).lower().rstrip("*").strip()
+    # A date-format hint is not part of the semantic column name.
+    # Accept common human- and Excel-generated annotations, not arbitrary text.
+    text = re.sub(r"(?<![a-z])(?:[\[(]\s*)?dd\s*[./-]?\s*m{2,4}\s*[./-]?\s*(?:yyyy|yy)(?:\s*[\])])?\s*$", "", text)
+    text = re.sub(r"\(without code\)", "", text)
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return " ".join(text.split())
 
@@ -95,6 +99,17 @@ ALIASES.update({
     "passport no": "passport_number", "passport number": "passport_number", "passport no as per passport": "passport_number",
     "date of departure": "start_date", "travel start date": "start_date", "travel dates": "start_date",
     "travel period": "start_date", "trip dates": "start_date", "travel date range": "start_date",
+    "travel date": "start_date", "trip start date": "start_date", "trip end date": "end_date",
+    "travel from date": "start_date", "travel date from": "start_date", "travel from": "start_date",
+    "travel to date": "end_date", "travel date to": "end_date", "travel to": "end_date",
+    "from date": "start_date", "date from": "start_date", "to date": "end_date", "date to": "end_date",
+    "travel departure date": "start_date", "travel return date": "end_date",
+    "journey start date": "start_date", "journey end date": "end_date",
+    "policy start date": "start_date", "policy end date": "end_date",
+    "insurance start date": "start_date", "insurance end date": "end_date",
+    "travelstartdate": "start_date", "travelenddate": "end_date",
+    "startdate": "start_date", "enddate": "end_date", "departuredate": "start_date", "returndate": "end_date",
+    "travel date from to": "start_date", "travel dates from to": "start_date",
     "travel end date": "end_date", "return travel date": "end_date", "travel commencement date": "start_date",
     "date of return": "end_date", "arrival date in india": "end_date", "birth date": "dob", "d o b": "dob",
     "residential address": "address_line_1", "address with pin code": "address_line_1",
@@ -135,8 +150,23 @@ def _issue(severity, field, issue, record=None, row_index=None):
             "field": field, "issue": issue}
 
 
-def _put(record, field, value, issues):
-    value = _string(value)
+def _excel_date_value(field, value, epoch):
+    # A bare serial is only meaningful in a spreadsheet date column. Never
+    # reinterpret passport numbers, free-text values or arbitrary numeric IDs.
+    if epoch is not None and field in {"start_date", "end_date", "dob"}:
+        raw = _string(value)
+        if re.fullmatch(r"\d{5}(?:\.\d+)?", raw):
+            serial = float(raw)
+            if 10000 <= serial < 100000:
+                try:
+                    return from_excel(serial, epoch).strftime("%d/%m/%Y")
+                except (ValueError, OverflowError, AttributeError):
+                    pass
+    return value
+
+
+def _put(record, field, value, issues, excel_epoch=None):
+    value = _string(_excel_date_value(field, value, excel_epoch))
     if not value:
         return
     if _string(record.get(field)) and record[field] != value:
@@ -155,7 +185,7 @@ def _is_header(values):
     return len(set(valid)) >= 2 and bool(set(valid) & IDENTITY)
 
 
-def _label_pairs(matrix, source, sheet, issues):
+def _label_pairs(matrix, source, sheet, issues, excel_epoch=None):
     records = []
     current = None
     pending = None
@@ -201,7 +231,7 @@ def _label_pairs(matrix, source, sheet, issues):
                 current = _record(source, sheet, i)
             else:
                 issues.append(_issue("error", field, "Repeated identity label before a complete passenger; split manually", current))
-        _put(current, field, value, issues)
+        _put(current, field, value, issues, excel_epoch)
     if current and any(current.get(f) for f in IDENTITY):
         records.append(current)
     elif current:
@@ -209,31 +239,112 @@ def _label_pairs(matrix, source, sheet, issues):
     return records
 
 
-def _parse_matrix(matrix, source, sheet, issues):
+def _sheet_travel_defaults(rows, source, sheet, issues, excel_epoch):
+    """Accept an unambiguous, explicitly labeled trip pair before a table header."""
+    if excel_epoch is None:
+        return {}
+    candidates = {"start_date": set(), "end_date": set()}
+    for i, values in enumerate(rows):
+        filled = [(j, v) for j, v in enumerate(values) if _string(v)]
+        if not filled:
+            continue
+        # The preamble is not a passenger form; require date-only labels.
+        if any(map_intake_header(v) in IDENTITY for _, v in filled):
+            return {}
+        labels = [(j, map_intake_header(v)) for j, v in filled if map_intake_header(v) in candidates]
+        if not labels or labels[0][0] != filled[0][0]:
+            continue
+        for j, field in labels:
+            following = next((v for k, v in filled if k > j), "")
+            if following and not map_intake_header(following):
+                value = following
+            elif i + 1 < len(rows):
+                next_row = rows[i + 1]
+                value = next_row[j] if len(next_row) > j else ""
+                if map_intake_header(value):
+                    continue
+            else:
+                continue
+            value = _string(_excel_date_value(field, value, excel_epoch))
+            span = _travel_range(value) if field == "start_date" else None
+            if span:
+                candidates["start_date"].add(span[0])
+                candidates["end_date"].add(span[1])
+            else:
+                normalized = _one_date(value)
+                try:
+                    datetime.strptime(normalized, "%d/%m/%Y")
+                except ValueError:
+                    continue
+                candidates[field].add(normalized)
+    if any(len(values) > 1 for values in candidates.values()):
+        issues.append(_issue("warning", "start_date", "Conflicting labeled trip dates above the table; not applied automatically", _record(source, sheet, "")))
+        return {}
+    if all(len(values) == 1 for values in candidates.values()):
+        pair = {field: next(iter(values)) for field, values in candidates.items()}
+        if datetime.strptime(pair["start_date"], "%d/%m/%Y") <= datetime.strptime(pair["end_date"], "%d/%m/%Y"):
+            return pair
+        issues.append(_issue("warning", "end_date", "Labeled trip period above the table is reversed; not applied automatically", _record(source, sheet, "")))
+    return {}
+
+
+def _apply_sheet_travel_defaults(rec, defaults, issues):
+    if not defaults:
+        return
+    span = _travel_range(rec.get("start_date", ""))
+    explicit = {"start_date": span[0] if span else _one_date(rec.get("start_date", "")),
+                "end_date": _one_date(rec.get("end_date", "")) or (span[1] if span else "")}
+    if any(value and value != defaults[field] for field, value in explicit.items()):
+        issues.append(_issue("warning", "start_date", "Passenger trip dates differ from sheet-wide dates; passenger values retained", rec))
+        return
+    for field, value in defaults.items():
+        if not explicit[field]:
+            rec[field] = value
+            issues.append(_issue("info", field, "Filled from explicit trip dates above the worksheet table", rec))
+
+
+def _parse_matrix(matrix, source, sheet, issues, excel_epoch=None, merged_vertical=None):
     rows = [list(x) for x in matrix]
     records = []
     headers = None
+    sheet_defaults = {}
+    header_row = None
+    merged_vertical = merged_vertical or {}
     for i, row in enumerate(rows, 1):
         if _is_header(row):
+            if headers is None:
+                sheet_defaults = _sheet_travel_defaults(rows[:i - 1], source, sheet, issues, excel_epoch)
+            else:
+                # A later header may start a different group/trip: never assume
+                # the first group's preamble applies to all later tables.
+                sheet_defaults = {}
             headers = [map_intake_header(x) for x in row]
+            header_row = i
             # Field/value vertical forms may have two recognized labels on one row.
             continue
         if headers is None or not any(_string(x) for x in row):
             continue
         rec = _record(source, sheet, i)
-        for field, value in zip(headers, row):
+        for j, (field, value) in enumerate(zip(headers, row)):
             if field:
-                _put(rec, field, value, issues)
+                anchor = merged_vertical.get((i, j + 1))
+                if field in {"start_date", "end_date"} and not _string(value) and anchor and anchor > header_row:
+                    anchor_row = rows[anchor - 1]
+                    if j < len(anchor_row) and _string(anchor_row[j]):
+                        value = anchor_row[j]
+                        issues.append(_issue("info", field, "Filled from explicitly merged travel-date cells", rec))
+                _put(rec, field, value, issues, excel_epoch)
         for j, value in enumerate(row):
             if _string(value) and (j >= len(headers) or headers[j] is None):
                 issues.append(_issue("warning", "unmapped", "Unrecognized populated column; verify source", rec))
         if not any(rec.get(k) for k in IDENTITY):
             issues.append(_issue("warning", "input", "Row has no mapped identity; not imported", rec))
             continue
+        _apply_sheet_travel_defaults(rec, sheet_defaults, issues)
         records.append(rec)
     if records:
         return records
-    return _label_pairs(rows, source, sheet, issues)
+    return _label_pairs(rows, source, sheet, issues, excel_epoch)
 
 
 def _plain_cell(value):
@@ -750,10 +861,28 @@ def _parse_file(filename, data, issues):
     records = []
     if suffix in (".xlsx", ".xls"):
         try:
-            with pd.ExcelFile(io.BytesIO(data)) as book:
+            # Keep the lightweight read-only path for ordinary workbooks.
+            # Where actual marked merged cells exist, use openpyxl metadata to
+            # distinguish a deliberately spanning date from an ordinary blank.
+            engine_kwargs = {}
+            if suffix == ".xlsx":
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    if any(b"<mergeCell " in archive.read(name) for name in archive.namelist()
+                           if name.startswith("xl/worksheets/") and name.endswith(".xml")):
+                        engine_kwargs["read_only"] = False
+            with pd.ExcelFile(io.BytesIO(data), engine_kwargs=engine_kwargs) as book:
+                epoch = getattr(book.book, "epoch", None)
+                if suffix == ".xls":
+                    epoch = MAC_EPOCH if getattr(book.book, "datemode", 0) else WINDOWS_EPOCH
                 for sheet in book.sheet_names:
                     frame = book.parse(sheet, header=None, dtype=object, keep_default_na=False)
-                    parsed = _parse_matrix(_spreadsheet_matrix(frame), filename, sheet, issues)
+                    merged_vertical = {}
+                    if engine_kwargs.get("read_only") is False:
+                        for merged in book.book[sheet].merged_cells.ranges:
+                            if merged.min_col == merged.max_col and merged.min_row < merged.max_row:
+                                for row_num in range(merged.min_row + 1, min(merged.max_row, len(frame)) + 1):
+                                    merged_vertical[(row_num, merged.min_col)] = merged.min_row
+                    parsed = _parse_matrix(_spreadsheet_matrix(frame), filename, sheet, issues, epoch, merged_vertical)
                     records.extend(parsed)
                     if not parsed and any(_string(v) for row in frame.values.tolist() for v in row):
                         issues.append(_issue("warning", "input", "Worksheet has data but no recognizable passenger records", _record(filename, sheet, "")))
@@ -799,7 +928,8 @@ def _one_date(text, year=None):
     text = strip_date_wrapping_quotes(_string(text))
     if not text:
         return ""
-    for fmt in ("%d %b %y", "%d %B %y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y", "%d %B %Y"):
+    for fmt in ("%d %b %y", "%d %B %y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y", "%d %B %Y",
+                "%d-%B-%Y", "%d-%B-%y", "%d%b%Y", "%d%b%y", "%d %b, %Y", "%d/%b/%Y"):
         try:
             return datetime.strptime(text, fmt).strftime("%d/%m/%Y")
         except ValueError:
@@ -811,14 +941,20 @@ def _one_date(text, year=None):
                 return result.strftime("%d/%m/%Y")
             except ValueError:
                 pass
-    return _string(normalize_date(text))
+    return _string(normalize_date(text, allow_partial=year is not None))
 
 
 def _travel_range(value):
     """Recognize explicit spans, but never infer a numeric separator as a date span."""
-    parts = re.split(r"\s+(?:to|until|[-–—])\s+|\s*\|\s*", _string(value), maxsplit=1, flags=re.I)
+    text = strip_date_wrapping_quotes(_string(value))
+    parts = re.split(r"\s+(?:to|until|-)\s+|\s*[|–—]\s*", text, maxsplit=1, flags=re.I)
     if len(parts) != 2:
-        return None
+        # A plain hyphen is ambiguous unless each side is a complete date.
+        complete = r"(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{2})"
+        compact = re.fullmatch(rf"({complete})\s*-\s*({complete})", text)
+        if not compact:
+            return None
+        parts = list(compact.groups())
     current_year = date.today().year
     start = _one_date(parts[0], current_year)
     try:
@@ -830,9 +966,12 @@ def _travel_range(value):
         end_dt = datetime.strptime(end, "%d/%m/%Y")
     except ValueError:
         return None
-    end_has_year = bool(re.search(r"\b(?:\d{2}|\d{4})$", parts[1].strip())) and bool(
-        re.search(r"(?:[a-zA-Z]|\d{1,2})[ /-]+(?:\d{2}|\d{4})$", parts[1].strip())
+    end_clean = strip_date_wrapping_quotes(parts[1])
+    end_has_year = bool(re.search(r"\b(?:\d{2}|\d{4})$", end_clean)) and bool(
+        re.search(r"(?:[a-zA-Z]|\d{1,2})[ ./-]+(?:\d{2}|\d{4})$", end_clean)
     )
+    # Compact month names and ISO dates are independently complete too.
+    end_has_year = end_has_year or bool(re.fullmatch(r"\d{1,2}[A-Za-z]{3,9}\d{2,4}|\d{4}-\d{1,2}-\d{1,2}", end_clean))
     # A two-component numeric date never contains a year.
     if re.fullmatch(r"\d{1,2}[/.-]\d{1,2}", parts[1].strip()):
         end_has_year = False
@@ -867,6 +1006,7 @@ def _normalize(rec, defaults, lookup, issues):
         else:
             row["end_date"] = range_end
     for field in ("start_date", "end_date", "dob"):
+        row[field] = strip_date_wrapping_quotes(row[field])
         if not row[field] and defaults.get(field):
             row[field] = _string(defaults[field])
             issues.append(_issue("info", field, "Filled from explicit common default", row))
@@ -1178,12 +1318,15 @@ def export_dolphin_template(df, template, include_source_sheet=False):
     return _shared_strings(out.getvalue())
 
 
-def export_global_csv(df):
+def export_global_csv(df, include_source_sheet=False):
     """Use legacy exporter; guard against spreadsheet formula execution on open."""
     safe = df.copy().fillna("")
     for col in safe.columns:
         safe[col] = safe[col].map(_string)
     result = export_old_portal(safe)
+    if include_source_sheet:
+        source = next((c for c in ("source_sheet_name", "SOURCE SHEET NAME") if c in safe.columns), None)
+        result["SOURCE SHEET NAME"] = safe[source].to_numpy() if source else ""
     for col in result.columns:
         result[col] = result[col].map(lambda v: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r")) else v)
     return result.to_csv(index=False).encode("utf-8-sig")

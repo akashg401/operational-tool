@@ -159,7 +159,8 @@ def quick_choices(state, history):
     if waiting=='trigger':
         return [('Tax Invoice','Tax Invoice')]
     if state.get('completed') and state.get('route')=='intake':
-        return [('Add more passengers','add more passengers'),('Download current batch','download current batch'),('New batch','new batch')]
+        source_choice = ('Exclude source sheet name','exclude source sheet name') if state.get('options',{}).get('include_source_sheet') else ('Include source sheet name','include source sheet name')
+        return [('Add more passengers','add more passengers'),('Download current batch','download current batch'),('New batch','new batch'),source_choice]
     return []
 
 

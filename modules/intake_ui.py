@@ -28,6 +28,11 @@ def render_intake(prefix='intake', portal_default='Dolphin portal', embedded=Fal
     pasted=st.text_area('Or paste an email, table or passenger form',height=145,key=f'{prefix}_pasted',placeholder='Paste passenger data here. Use a header row or clearly labeled fields.')
     st.markdown('#### 2 · Configure output')
     portal=st.radio('Portal', ['Dolphin portal','Global portal'],index=0 if portal_default.startswith('Dolphin') else 1,horizontal=True,key=f'{prefix}_portal')
+    include_source_sheet=st.checkbox(
+        'Include source sheet name in downloaded file',
+        value=False,key=f'{prefix}_include_source_sheet',
+        help='Adds a reference-only SOURCE SHEET NAME column at the end. Leave unchecked for the exact standard portal format.',
+    )
     with st.expander('Common passenger details (optional)'):
         st.caption('Only fills missing values. Leave blank if not explicitly provided.')
         col1,col2=st.columns(2)
@@ -61,7 +66,7 @@ def render_intake(prefix='intake', portal_default='Dolphin portal', embedded=Fal
         st.warning('No passenger records were identified. Review the source issues and adjust the input.')
         if not original_issues.empty: st.dataframe(original_issues,use_container_width=True,hide_index=True)
         return
-    st.caption('Editable results. Remove conflicting duplicate rows only after comparing sources. Source columns are retained for review, not included in the portal export.')
+    st.caption('Editable results. Remove conflicting duplicate rows only after comparing sources. Source columns remain available for review. The source sheet name is included in the download only when selected above.')
     provenance=[c for c in records.columns if c.startswith('source_')]
     edited=st.data_editor(records,use_container_width=True,hide_index=True,key=editor_key,disabled=provenance,num_rows='dynamic')
     try:
@@ -87,10 +92,10 @@ def render_intake(prefix='intake', portal_default='Dolphin portal', embedded=Fal
         st.download_button('Download current error report',_csv_bytes(current),'intake_validation.csv','text/csv',key=f'{prefix}_validation_csv')
     try:
         if portal.startswith('Dolphin'):
-            data=export_dolphin_template(edited,TEMPLATE)
+            data=export_dolphin_template(edited,TEMPLATE,include_source_sheet=include_source_sheet)
             st.download_button('Download Dolphin XLSX draft' if not current.empty or not source_issues.empty else 'Download Dolphin XLSX',data,'Dolphin_Group_Policy.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary',key=f'{prefix}_dolphin')
         else:
-            data=export_global_csv(edited)
+            data=export_global_csv(edited,include_source_sheet=include_source_sheet)
             st.download_button('Download Global CSV draft' if not current.empty or not source_issues.empty else 'Download Global CSV',data,'Global_Portal.csv','text/csv',type='primary',key=f'{prefix}_global')
     except Exception as exc:
         st.error(f'Export failed: {type(exc).__name__}. Review the data and try again.')
